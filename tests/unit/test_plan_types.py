@@ -39,6 +39,17 @@ def test_promax_matches_pro_model_plan_entitlement():
     assert account_plan_matches_allowed("promax", frozenset({"plus"})) is False
 
 
+def test_promax_preserves_identity_and_pro_family_entitlement():
+    assert normalize_account_plan_type(" ProMax ") == "promax"
+    assert normalize_rate_limit_plan_type(" ProMax ") == "promax"
+    assert coerce_account_plan_type(" ProMax ", default="plus") == "promax"
+    assert account_plan_matches_allowed("promax", frozenset({"pro"})) is True
+    assert account_plan_matches_allowed("promax", frozenset({"promax"})) is True
+    assert account_plan_matches_allowed("promax", frozenset({"plus"})) is False
+    assert account_plan_matches_allowed("pro", frozenset({"promax"})) is False
+    assert account_plan_matches_allowed("prolite", frozenset({"promax"})) is False
+
+
 def test_unknown_plan_passes_when_explicitly_allowed():
     assert account_plan_matches_allowed("future_plan", frozenset({"future_plan", "plus"})) is True
 
