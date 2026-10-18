@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
 from enum import StrEnum
 from typing import Any, Mapping, TypeVar
 
@@ -45,6 +44,7 @@ from app.core.metrics.prometheus import (
 from app.core.openai.requests import (
     ResponsesRequest,
 )
+from app.core.utils.async_iterator import _owned_response_iterator
 from app.core.utils.request_id import get_request_id
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.modules.api_keys.service import (
@@ -533,8 +533,8 @@ class _HTTPBridgeOwnerForwardingMixin:
                 scheduler=scheduler_for(self),
                 clock=clock,
             )
-            async with aclosing(client_stream):
-                async for event_block in client_stream:
+            async with _owned_response_iterator(client_stream) as events:
+                async for event_block in events:
                     forwarded_any = True
                     event_payload = parse_sse_data_json(event_block)
                     event_type = _event_type_from_payload(None, event_payload)

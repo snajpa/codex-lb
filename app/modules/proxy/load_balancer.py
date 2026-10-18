@@ -2705,7 +2705,10 @@ def _state_from_account(
     long_window_key = "secondary"
     if effective_secondary_entry is not None and effective_secondary_entry.window == "monthly":
         long_window_key = "monthly"
-    capacity_credits = usage_core.capacity_for_plan(account.plan_type, long_window_key) or 0.0
+    # Pro Max reports percentages, not an absolute allowance. Use the Pro
+    # reference only for scheduling and lease pressure, never usage totals.
+    capacity_plan = "pro" if normalize_account_plan_type(account.plan_type) == "promax" else account.plan_type
+    capacity_credits = usage_core.capacity_for_plan(capacity_plan, long_window_key) or 0.0
     pressure_pct = compute_runtime_pressure_pct(runtime, tunables)
     effective_used_percent = apply_runtime_pressure_pct(used_percent, pressure_pct)
     effective_secondary_used_percent = apply_runtime_pressure_pct(secondary_used, pressure_pct)

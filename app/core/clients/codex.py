@@ -24,6 +24,7 @@ from app.core.clients.native_egress import (
     NativeWebSocketRequest,
     discover_native_egress_client,
 )
+from app.core.clients.sse_body import iter_sse_body_chunks
 from app.core.resilience.network_recovery import (
     PROCESS_NETWORK_UNAVAILABLE_CODE,
     is_pre_dispatch_connection_failure,
@@ -156,7 +157,7 @@ class _SessionOwnedContent:
         self._session = session
 
     def iter_chunked(self, size: int) -> Any:
-        return self._iter_and_close(self._response.content.iter_chunked(size))
+        return self._iter_and_close(iter_sse_body_chunks(self._response.content, size))
 
     async def _iter_and_close(self, iterator: Any) -> Any:
         try:
@@ -182,27 +183,31 @@ class _SessionOwnedResponse:
         finally:
             await self._session.close()
 
+    async def _read_body(self) -> bytes:
+        result = self._response.read()
+        if asyncio.iscoroutine(result):
+            result = await result
+        if isinstance(result, bytes):
+            return result
+        if isinstance(result, str):
+            return result.encode()
+        return b""
+
     async def read(self) -> bytes:
         try:
-            result = self._response.read()
-            if asyncio.iscoroutine(result):
-                result = await result
-            if isinstance(result, bytes):
-                return result
-            if isinstance(result, str):
-                return result.encode()
-            return b""
+            return await self._read_body()
         finally:
             await self.release()
 
     async def text(self) -> str:
         return (await self.read()).decode("utf-8", errors="replace")
 
-    async def json(self, *args: Any, **kwargs: Any) -> Any:
+    async def json(self, *args: Any, release_response: bool = True, **kwargs: Any) -> Any:
         del args, kwargs
-        import json
-
-        return json.loads(await self.read())
+        # Compact owns release until its validated completion has been handed off.
+        # Other consumers keep the existing read-and-release contract.
+        body = await self.read() if release_response else await self._read_body()
+        return json.loads(body)
 
 
 class _SessionOwnedWebSocketContext:

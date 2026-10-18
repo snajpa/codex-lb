@@ -1236,14 +1236,11 @@ def _strip_compact_unsupported_fields(payload: MutableJsonObject) -> MutableJson
     normalized_payload = _normalize_responses_input_instructions(payload)
     if is_json_mapping(normalized_payload):
         payload = dict(normalized_payload)
-    _trim_compact_input_for_upstream(payload)
     _normalize_compaction_trigger_singleton(payload)
     payload.pop("store", None)
     payload.pop("text", None)
-    payload.pop("tools", None)
-    payload.pop("tool_choice", None)
     payload.pop("client_metadata", None)
-    payload["parallel_tool_calls"] = False
+    payload.setdefault("parallel_tool_calls", True)
     return payload
 
 

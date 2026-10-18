@@ -484,9 +484,9 @@ def responses_input_suffix_retains_prior_output(
             call_id = item.get("call_id")
             if not isinstance(call_id, str) or not pending_suffix_calls:
                 return False
-            if pending_suffix_calls[0] != (call_type, call_id):
+            if (call_type, call_id) not in pending_suffix_calls:
                 return False
-            pending_suffix_calls.popleft()
+            pending_suffix_calls.remove((call_type, call_id))
             continue
         if item_type in (None, "message") and item.get("role") == "assistant":
             if pending_suffix_calls or not _is_retained_response_message(item):
@@ -688,6 +688,8 @@ def responses_input_suffix_matches_pending_tool_calls(
     suffix_calls: dict[str, str] = {}
     suffix_output_order: list[tuple[str, str]] = []
     suffix_outputs: dict[str, str] = {}
+    expected = dict(pending_tool_calls)
+    fresh_input_seen = False
     for item in cast(list[dict[str, JsonValue]], suffix):
         item_type = cast(str, item["type"])
         call_id = item.get("call_id")
@@ -1169,9 +1171,9 @@ def _direct_tool_call_prefix_state(
             call_id = item.get("call_id")
             if not _is_nonblank_string(call_id) or not pending_calls:
                 return None
-            if pending_calls[0] != (call_type, call_id):
+            if (call_type, call_id) not in pending_calls:
                 return None
-            pending_calls.popleft()
+            pending_calls.remove((call_type, call_id))
             if not pending_calls:
                 pending_window_developer_seen = False
                 pending_window_held_parallel_calls = False

@@ -6,7 +6,6 @@ import json
 import logging
 import math
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing
 from typing import Any, AsyncIterator, Literal, Mapping, TypeVar, cast, get_args
 from uuid import uuid4
 
@@ -55,6 +54,7 @@ from app.core.openai.requests import (
     ResponsesRequest,
 )
 from app.core.types import JsonObject, JsonValue
+from app.core.utils.async_iterator import _owned_response_iterator
 from app.core.utils.request_id import ensure_request_id, ensure_request_scope_id
 from app.core.utils.sse import format_sse_event, parse_sse_data_json, sse_block_with_payload
 from app.core.utils.time import utcnow
@@ -1567,8 +1567,8 @@ class _HTTPBridgeStreamingMixin:
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 **retry_kwargs,
             )
-            async with aclosing(retry_stream):
-                async for line in retry_stream:
+            async with _owned_response_iterator(retry_stream) as events:
+                async for line in events:
                     yield line
             return
 
@@ -1610,8 +1610,8 @@ class _HTTPBridgeStreamingMixin:
                     bridge_payload=bridge_payload,
                     inline_image_request=inline_image_request_admitted,
                 )
-                async with aclosing(bridge_stream):
-                    async for line in bridge_stream:
+                async with _owned_response_iterator(bridge_stream) as events:
+                    async for line in events:
                         bridge_yielded_any = True
                         yield line
             except ProxyResponseError as exc:
@@ -1769,8 +1769,8 @@ class _HTTPBridgeStreamingMixin:
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         )
-        async with aclosing(retry_stream):
-            async for line in retry_stream:
+        async with _owned_response_iterator(retry_stream) as events:
+            async for line in events:
                 yield line
 
     async def _stream_via_http_bridge_impl(
@@ -3613,8 +3613,8 @@ class _HTTPBridgeStreamingMixin:
                     proxy_api_authorization=proxy_api_authorization,
                     client_ip=client_ip,
                 )
-                async with aclosing(owner_stream):
-                    async for line in owner_stream:
+                async with _owned_response_iterator(owner_stream) as events:
+                    async for line in events:
                         forwarded_any = True
                         yield line
                 return
