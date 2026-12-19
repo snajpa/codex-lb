@@ -10,6 +10,8 @@ import {
   useDashboardRequestActivity,
 } from "@/features/dashboard/hooks/use-dashboard";
 import { server } from "@/test/mocks/server";
+import { createAccountSummary, createDashboardProjections } from "@/test/mocks/factories";
+import type { WeeklyPaceWindowMinutes } from "@/features/dashboard/schemas";
 import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
 import { getBrowserReportsTimeZone } from "@/features/reports/date";
 
@@ -18,6 +20,7 @@ vi.mock("@/features/reports/date", () => ({
 }));
 
 const getBrowserReportsTimeZoneMock = vi.mocked(getBrowserReportsTimeZone);
+import { buildWeeklyCreditPace } from "@/features/dashboard/utils";
 
 function createTestQueryClient(): QueryClient {
   return new QueryClient({
@@ -34,6 +37,19 @@ function createWrapper(queryClient: QueryClient) {
   return function Wrapper({ children }: PropsWithChildren) {
     return createElement(QueryClientProvider, { client: queryClient }, children);
   };
+}
+
+function eagerProjection() {
+  const estimate = buildWeeklyCreditPace([createAccountSummary({
+    resetAtSecondary: new Date(Date.now() + 3 * 86400000).toISOString(),
+  })]);
+  if (!estimate) throw new Error("Missing pace fixture");
+  const pace = (minutes: WeeklyPaceWindowMinutes) => ({
+    ...estimate, burnWindowMinutes: minutes, paceGapSmoothingMinutes: 30,
+    burnRateRecentCreditsPerHour: minutes, forecastBurnRateCreditsPerHour: minutes,
+  });
+  return createDashboardProjections({ weeklyCreditPace: pace(180),
+    weeklyCreditPaceWindows: { 5: pace(5), 15: pace(15), 60: pace(60), 180: pace(180) } });
 }
 
 describe("useDashboard", () => {
@@ -108,11 +124,92 @@ describe("useDashboard", () => {
       wrapper: createWrapper(queryClient),
     });
 
-    const query = queryClient.getQueryCache().find({ queryKey: ["dashboard", "projections"] });
+    const query = queryClient.getQueryCache().find({ queryKey: ["dashboard", "projections", "all-windows"] });
     const refetchInterval = (query?.options as { refetchInterval?: unknown } | undefined)
       ?.refetchInterval;
-    expect(refetchInterval).toBeTypeOf("function");
-    expect((refetchInterval as (value: unknown) => number)(query)).toBe(5_000);
+    expect(typeof refetchInterval).toBe("function");
+    expect((refetchInterval as (q: unknown) => number)(query)).toBe(5_000);
+  });
+
+  it("loads every window in one request before selection and switches from cache", async () => {
+    const requested: string[] = [];
+    server.use(http.get("/api/dashboard/projections", ({ request }) => {
+      requested.push(request.url);
+      return HttpResponse.json(eagerProjection());
+    }));
+    const queryClient = createTestQueryClient();
+    const { result, rerender } = renderHook(
+      ({ minutes }: { minutes: WeeklyPaceWindowMinutes }) => useDashboardProjections(true, minutes),
+      { wrapper: createWrapper(queryClient), initialProps: { minutes: 180 as WeeklyPaceWindowMinutes } },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.weeklyCreditPaceWindows).toBeDefined();
+    for (const minutes of [5, 15, 60, 180] as const) {
+      rerender({ minutes });
+      expect(result.current.data?.weeklyCreditPace?.burnRateRecentCreditsPerHour).toBe(minutes);
+      expect(result.current.data?.weeklyCreditPace?.burnWindowMinutes).toBe(minutes);
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isFetching).toBe(false);
+    }
+    expect(requested).toHaveLength(1);
+    expect(new URL(requested[0]).searchParams.has("burnWindowMinutes")).toBe(false);
+  });
+
+  it("honors selection made while the shared background read is pending", async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    server.use(http.get("/api/dashboard/projections", async () => {
+      requests += 1;
+      await held;
+      return HttpResponse.json(eagerProjection());
+    }));
+    const queryClient = createTestQueryClient();
+    const { result, rerender } = renderHook(
+      ({ minutes }: { minutes: WeeklyPaceWindowMinutes }) => useDashboardProjections(true, minutes),
+      { wrapper: createWrapper(queryClient), initialProps: { minutes: 180 as WeeklyPaceWindowMinutes } },
+    );
+    await waitFor(() => expect(requests).toBe(1));
+    rerender({ minutes: 5 });
+    rerender({ minutes: 60 });
+    expect(result.current.isLoading).toBe(true);
+    release();
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.weeklyCreditPace?.burnWindowMinutes).toBe(60);
+    expect(requests).toBe(1);
+  });
+
+  it("keeps correct cached values during a shared refresh error and recovers", async () => {
+    let fail = false;
+    server.use(http.get("/api/dashboard/projections", () => fail
+      ? HttpResponse.json({ error: { code: "failed", message: "unavailable" } }, { status: 503 })
+      : HttpResponse.json(eagerProjection())));
+    const queryClient = createTestQueryClient();
+    const { result, rerender } = renderHook(
+      ({ minutes }: { minutes: WeeklyPaceWindowMinutes }) => useDashboardProjections(true, minutes),
+      { wrapper: createWrapper(queryClient), initialProps: { minutes: 180 as WeeklyPaceWindowMinutes } },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    fail = true;
+    await result.current.refetch();
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    rerender({ minutes: 5 });
+    expect(result.current.data?.weeklyCreditPace?.burnWindowMinutes).toBe(5);
+    expect(result.current.isLoading).toBe(false);
+    fail = false;
+    await result.current.refetch();
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.weeklyCreditPace?.burnRateRecentCreditsPerHour).toBe(5);
+  });
+
+  it("does not replace an explicitly unavailable window with the default value", async () => {
+    const data = eagerProjection();
+    data.weeklyCreditPaceWindows![5] = null;
+    server.use(http.get("/api/dashboard/projections", () => HttpResponse.json(data)));
+    const queryClient = createTestQueryClient();
+    const { result } = renderHook(() => useDashboardProjections(true, 5), { wrapper: createWrapper(queryClient) });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.weeklyCreditPace).toBeNull();
   });
 
   it("exposes error state on request failure", async () => {
@@ -229,4 +326,16 @@ describe("useDashboard", () => {
       }),
     ).toBeDefined();
   });
+});
+
+it("marks an old retained backend response as incompatible instead of missing quota samples", async () => {
+  const legacy = { ...eagerProjection(), weeklyCreditPaceWindows: undefined };
+  server.use(http.get("*/api/dashboard/projections", () => HttpResponse.json(legacy)));
+  const client = createTestQueryClient();
+  const { result, unmount } = renderHook(() => useDashboardProjections(true, 5), { wrapper: createWrapper(client) });
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(result.current.data?.windowCompatible).toBe(false);
+  expect(result.current.data?.weeklyCreditPace).toBeNull();
+  unmount();
+  client.clear();
 });

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.scheduling.leader_election import LeaderElection
 from app.core.types import JsonValue
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import is_mysql
 from app.db.models import ReadSnapshot, SchedulerLeader
 from app.modules.accounts.usage_rollup import _insert_fn
 
@@ -66,7 +67,8 @@ async def _database_now(session: AsyncSession) -> datetime:
     if dialect == "sqlite":
         value = (await session.execute(select(func.strftime("%Y-%m-%d %H:%M:%f", "now")))).scalar_one()
         return datetime.fromisoformat(str(value))
-    clock = func.clock_timestamp()
+    # Match the lease writer's session-clock domain; MySQL sessions need not use UTC.
+    clock = func.now(6) if is_mysql(dialect) else func.clock_timestamp()
     return _utc_naive((await session.execute(select(clock))).scalar_one())
 
 
@@ -97,7 +99,10 @@ class SnapshotRepository:
 
     async def _insert_missing(self, values: dict[str, object]) -> None:
         stmt = _insert_fn(self.session)(ReadSnapshot).values(**values)
-        stmt = stmt.on_conflict_do_nothing(index_elements=[ReadSnapshot.snapshot_key])
+        if is_mysql(self.session.get_bind().dialect.name):
+            stmt = stmt.on_duplicate_key_update(snapshot_key=stmt.inserted.snapshot_key)
+        else:
+            stmt = stmt.on_conflict_do_nothing(index_elements=[ReadSnapshot.snapshot_key])
         await self.session.execute(stmt)
 
     async def register(
@@ -125,7 +130,7 @@ class SnapshotRepository:
                 await self.session.commit()
             return key
         # Discard the initial read view before acquiring the registry writer
-        # reservation (including when a reader has already opened a transaction).
+        # reservation (required for SQLite upgrades and MySQL repeatable read).
         await self.session.rollback()
         # Registry serialization bounds rows across replicas, not only in one
         # process. It never holds a lock while a report is being calculated.
@@ -279,6 +284,8 @@ class SnapshotRepository:
             report_end = sql_cast(ReadSnapshot.payload_json, JSON)["range"]["end"].as_string()
         else:
             report_end = func.json_extract(ReadSnapshot.payload_json, "$.range.end")
+            if is_mysql(dialect):
+                report_end = func.json_unquote(report_end)
         rows = (
             await self.session.execute(
                 select(ReadSnapshot.snapshot_key, ReadSnapshot.generated_at, report_end).where(

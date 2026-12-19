@@ -115,15 +115,16 @@ def test_smoke_backend_keeps_snapshot_production_but_disables_other_background_l
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     smoke_harness = _load_smoke_harness()
-    snapshot_builder = main_module.build_read_snapshot_scheduler
-    disabled_builders = tuple(name for name in BACKGROUND_LOOP_BUILDERS if name != "build_read_snapshot_scheduler")
-    assert smoke_harness.BACKGROUND_LOOP_BUILDERS == disabled_builders
+    assert smoke_harness.BACKGROUND_LOOP_BUILDERS == tuple(
+        name for name in BACKGROUND_LOOP_BUILDERS if name != "build_read_snapshot_scheduler"
+    )
+    read_builder = main_module.build_read_snapshot_scheduler
 
     smoke_harness._disable_background_loops(main_module, setter=monkeypatch.setattr)
 
-    assert main_module.build_read_snapshot_scheduler is snapshot_builder
-    for builder_name in disabled_builders:
+    for builder_name in smoke_harness.BACKGROUND_LOOP_BUILDERS:
         assert isinstance(getattr(main_module, builder_name)(), smoke_harness._NoopScheduler), builder_name
+    assert main_module.build_read_snapshot_scheduler is read_builder
     assert main_module.start_live_usage_ingestor() is None
 
 

@@ -30,9 +30,17 @@ from app.modules.dashboard.schemas import (
     DepletionResponse,
     WeeklyCreditApiKeyAttribution,
     WeeklyCreditPaceResponse,
+    WeeklyPaceWindowMinutes,
 )
 from app.modules.dashboard.spend_projection import build_spend_projection
-from app.modules.dashboard.weekly_pace import DEMAND_WINDOW, FLEET_BURN_WINDOW, build_weekly_credit_pace
+from app.modules.dashboard.traffic_pace import build_pace_calibrations
+from app.modules.dashboard.weekly_pace import (
+    DEMAND_WINDOW,
+    FLEET_BURN_WINDOW,
+    PACE_ELIGIBLE_ACCOUNT_STATUSES,
+    WEEKLY_PACE_WINDOWS,
+    build_weekly_credit_pace,
+)
 from app.modules.usage.builders import (
     align_bucket_window_start,
     build_activity_summaries,
@@ -99,6 +107,7 @@ class DashboardService:
         timeframe_key: DashboardOverviewTimeframeKey = "7d",
         *,
         redact_identity: bool = False,
+        burn_window_minutes: WeeklyPaceWindowMinutes = 180,
         precomputed_projections: DashboardProjectionsResponse | None = None,
     ) -> DashboardOverviewResponse:
         now = utcnow()
@@ -213,15 +222,17 @@ class DashboardService:
                 since=now - DEMAND_WINDOW,
                 until=now,
             )
+            pace_now = utcnow()
             weekly_credit_pace = build_weekly_credit_pace(
                 accounts=accounts,
                 account_summaries=account_summaries,
                 secondary_history=secondary_history,
-                now=now,
+                now=pace_now,
                 usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
                 trailing_demand_used_percent_by_account=trailing_demand,
                 working_days=_parse_weekly_pace_working_days(dashboard_settings.weekly_pace_working_days),
                 smoothing_window_minutes=dashboard_settings.weekly_pace_smoothing_minutes,
+                burn_window_minutes=burn_window_minutes,
             )
             await _attach_top_api_keys(self._repo, weekly_credit_pace, now)
 
@@ -229,12 +240,12 @@ class DashboardService:
                 accounts,
                 {},
                 secondary_history,
-                now=now,
+                now=pace_now,
                 usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
             )
         else:
-            weekly_credit_pace = precomputed_projections.weekly_credit_pace
-            quota_burn = precomputed_projections.quota_burn
+            weekly_credit_pace = precomputed_projections.weekly_credit_pace_windows[burn_window_minutes]
+            quota_burn = [row for row in precomputed_projections.quota_burn if row.window == "secondary"]
         spend_since = max(now - timedelta(hours=1), earliest_activity_at) if earliest_activity_at is not None else now
         spend_since = min(now, spend_since)
         spend_inputs = await self._repo.spend_projection_inputs(spend_since, now)
@@ -252,7 +263,9 @@ class DashboardService:
             api_spend_projection=spend_projection,
         )
 
-    async def get_projections(self) -> DashboardProjectionsResponse:
+    async def get_projections(
+        self, *, burn_window_minutes: WeeklyPaceWindowMinutes = 180
+    ) -> DashboardProjectionsResponse:
         now = utcnow()
         accounts = await self._repo.list_accounts()
         primary_usage = await self._repo.latest_usage_by_account("primary")
@@ -280,18 +293,37 @@ class DashboardService:
             since=now - DEMAND_WINDOW,
             until=now,
         )
-        weekly_credit_pace = build_weekly_credit_pace(
-            accounts=accounts,
-            account_summaries=account_summaries,
-            secondary_history=secondary_history,
-            now=now,
-            usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
-            trailing_demand_used_percent_by_account=trailing_demand,
-            working_days=_parse_weekly_pace_working_days(dashboard_settings.weekly_pace_working_days),
-            smoothing_window_minutes=dashboard_settings.weekly_pace_smoothing_minutes,
+        pace_now = utcnow()
+        traffic_calibrations = build_pace_calibrations(
+            secondary_history,
+            eligible_accounts={account.id for account in accounts if account.status in PACE_ELIGIBLE_ACCOUNT_STATUSES},
+            now=pace_now,
         )
+        traffic_work = await self._repo.traffic_pace_work(traffic_calibrations, now=pace_now)
+        weekly_credit_pace_windows = {
+            window: build_weekly_credit_pace(
+                accounts=accounts,
+                account_summaries=account_summaries,
+                secondary_history=secondary_history,
+                now=pace_now,
+                usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
+                trailing_demand_used_percent_by_account=trailing_demand,
+                working_days=_parse_weekly_pace_working_days(dashboard_settings.weekly_pace_working_days),
+                smoothing_window_minutes=dashboard_settings.weekly_pace_smoothing_minutes,
+                burn_window_minutes=window,
+                traffic_calibrations=traffic_calibrations,
+                traffic_work=traffic_work,
+            )
+            for window in WEEKLY_PACE_WINDOWS
+        }
+        weekly_credit_pace = weekly_credit_pace_windows[burn_window_minutes]
         await _attach_top_api_keys(self._repo, weekly_credit_pace, now)
+        if weekly_credit_pace is not None:
+            for pace in weekly_credit_pace_windows.values():
+                if pace is not None:
+                    pace.top_api_keys = weekly_credit_pace.top_api_keys
         return DashboardProjectionsResponse(
+            weekly_credit_pace_windows=weekly_credit_pace_windows,
             depletion_primary=pri_depletion,
             depletion_secondary=sec_depletion,
             weekly_credit_pace=weekly_credit_pace,
@@ -299,7 +331,7 @@ class DashboardService:
                 accounts,
                 primary_history,
                 secondary_history,
-                now=now,
+                now=pace_now,
                 usage_refresh_interval_seconds=USAGE_REFRESH_INTERVAL_SECONDS,
             ),
         )

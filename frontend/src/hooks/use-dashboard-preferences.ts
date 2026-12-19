@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import type { WeeklyPaceWindowMinutes } from "@/features/dashboard/schemas";
+
 import type { AccountListSort, AccountListSortKey } from "@/features/dashboard/components/account-list";
 
 const ACCOUNT_BURNRATE_STORAGE_KEY = "codex-lb-account-burnrate-enabled";
@@ -7,6 +9,7 @@ const ACCOUNT_VIEW_MODE_STORAGE_KEY = "codex-lb-dashboard-account-view-mode";
 const ACCOUNT_LIST_SORT_STORAGE_KEY = "codex-lb-dashboard-account-list-sort";
 const DASHBOARD_REFRESH_STORAGE_KEY = "codex-lb-dashboard-refresh-seconds";
 export const DASHBOARD_DISPLAY_MODE_STORAGE_KEY = "codex-lb-dashboard-display-mode";
+const WEEKLY_PACE_WINDOW_STORAGE_KEY = "codex-lb-weekly-pace-window-minutes";
 
 export type DashboardRefreshSeconds = 5 | 15 | 30 | 60;
 
@@ -20,6 +23,8 @@ type DashboardPreferencesState = {
   accountListSort: AccountListSort;
   refreshSeconds: DashboardRefreshSeconds;
   dashboardDisplayMode: DashboardDisplayMode;
+  weeklyPaceWindowMinutes: WeeklyPaceWindowMinutes;
+  setWeeklyPaceWindowMinutes: (minutes: WeeklyPaceWindowMinutes) => void;
   initialized: boolean;
   initializePreferences: () => void;
   setAccountBurnrateEnabled: (enabled: boolean) => void;
@@ -157,6 +162,7 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   accountListSort: null,
   refreshSeconds: 15,
   dashboardDisplayMode: "weeklyPace",
+  weeklyPaceWindowMinutes: 180,
   initialized: false,
   initializePreferences: () => {
     const accountBurnrateEnabled = readStoredAccountBurnrateEnabled() ?? true;
@@ -164,6 +170,9 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
     const accountListSort = readStoredAccountListSort();
     const refreshSeconds = readStoredRefreshSeconds() ?? 15;
     const dashboardDisplayMode = readStoredDashboardDisplayMode() ?? "weeklyPace";
+    const storedWindow = typeof window === "undefined" ? 180 : Number(window.localStorage.getItem(WEEKLY_PACE_WINDOW_STORAGE_KEY));
+    const weeklyPaceWindowMinutes = storedWindow === 1 ? 5 : storedWindow === 5 || storedWindow === 15 || storedWindow === 60 ? storedWindow : 180;
+    if (typeof window !== "undefined") window.localStorage.setItem(WEEKLY_PACE_WINDOW_STORAGE_KEY, String(weeklyPaceWindowMinutes));
     persistAccountBurnrateEnabled(accountBurnrateEnabled);
     persistAccountViewMode(accountViewMode);
     persistAccountListSort(accountListSort);
@@ -175,6 +184,7 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
       accountListSort,
       refreshSeconds,
       dashboardDisplayMode,
+      weeklyPaceWindowMinutes,
       initialized: true,
     });
   },
@@ -189,6 +199,10 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   setAccountListSort: (sort) => {
     persistAccountListSort(sort);
     set({ accountListSort: sort, initialized: true });
+  },
+  setWeeklyPaceWindowMinutes: (minutes) => {
+    if (typeof window !== "undefined") window.localStorage.setItem(WEEKLY_PACE_WINDOW_STORAGE_KEY, String(minutes));
+    set({ weeklyPaceWindowMinutes: minutes });
   },
   setRefreshSeconds: (seconds) => {
     persistRefreshSeconds(seconds);

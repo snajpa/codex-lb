@@ -47,8 +47,8 @@ class _NoopScheduler:
     async def start(self) -> None:
         return None
 
-    async def stop(self) -> None:
-        return None
+    async def stop(self) -> bool:
+        return True
 
 
 def _disable_background_loops(
@@ -179,7 +179,9 @@ def run() -> int:
             _wait_until_ready(server, base_url)
             playwright_environment = environment | {
                 "CODEX_LB_BROWSER_SMOKE_BASE_URL": base_url,
-                "CODEX_LB_BROWSER_SMOKE_OUTPUT_DIR": str(data_dir / "playwright-output"),
+                "CODEX_LB_BROWSER_SMOKE_OUTPUT_DIR": os.environ.get(
+                    "CODEX_LB_BROWSER_SMOKE_OUTPUT_DIR", str(data_dir / "playwright-output")
+                ),
             }
             playwright_environment.pop("CODEX_LB_DASHBOARD_BOOTSTRAP_TOKEN")
             completed = subprocess.run(

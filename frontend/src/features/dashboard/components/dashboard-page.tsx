@@ -92,6 +92,8 @@ export function DashboardPage() {
   const queryClient = useQueryClient();
   const isDark = useThemeStore((s) => s.theme === "dark");
   const showAccountBurnrate = useDashboardPreferencesStore((s) => s.accountBurnrateEnabled);
+  const burnWindowMinutes = useDashboardPreferencesStore((s) => s.weeklyPaceWindowMinutes);
+  const setBurnWindowMinutes = useDashboardPreferencesStore((s) => s.setWeeklyPaceWindowMinutes);
   const accountViewMode = useDashboardPreferencesStore((s) => s.accountViewMode);
   const fullscreenAccounts = searchParams.get("accountsFullscreen") === "1";
   const accountListSort = useDashboardPreferencesStore((s) => s.accountListSort);
@@ -163,7 +165,7 @@ export function DashboardPage() {
     useState<RetainedDashboardLoadError | null>(null);
   const [overviewRetryTimeframe, setOverviewRetryTimeframe] =
     useState<OverviewTimeframe | null>(null);
-  const projectionsQuery = useDashboardProjections();
+  const projectionsQuery = useDashboardProjections(initialized, burnWindowMinutes);
   const conversationsState = useConversations({
     enabled: !fullscreenAccounts && canReadConversations && dashboardView === "conversations",
   });
@@ -285,6 +287,13 @@ export function DashboardPage() {
   }, [updateFilters]);
 
   const overview = dashboardQuery.data;
+  // Cumulative-week fallbacks are not measurements for the selected window.
+  // An explicit unavailable overview also invalidates a retained projection.
+  const selectedWeeklyPace = overview?.weeklyCreditPace === null
+    ? null
+    : projectionsQuery.data?.weeklyCreditPace !== undefined
+      ? projectionsQuery.data.weeklyCreditPace
+      : burnWindowMinutes === 180 ? overview?.weeklyCreditPace ?? null : null;
   const logPage = logsQuery.data;
 
   const view = useMemo(() => {
@@ -446,7 +455,9 @@ export function DashboardPage() {
     [optionsQuery.data?.statuses, t],
   );
 
-  const dashboardLoadError = isSnapshotWarming(dashboardQuery.error) ? null : getErrorMessageOrNull(dashboardQuery.error);
+  const dashboardWarming = isSnapshotWarming(dashboardQuery.error);
+  const projectionsWarming = isSnapshotWarming(projectionsQuery.error);
+  const dashboardLoadError = dashboardWarming ? null : getErrorMessageOrNull(dashboardQuery.error);
   if (
     retainedDashboardLoadError !== null &&
     (overview || retainedDashboardLoadError.timeframe !== dashboardTimeframe)
@@ -519,9 +530,10 @@ export function DashboardPage() {
         </div>
       </div>
 
+      <ReadSnapshotStatus snapshot={overview?.snapshot} warming={dashboardWarming} />
       {errorMessage ? <AlertMessage variant="error">{errorMessage}</AlertMessage> : null}
 
-      {(dashboardQuery.isPending || dashboardQuery.isFetching || isSnapshotWarming(dashboardQuery.error)) &&
+      {(dashboardQuery.isPending || dashboardQuery.isFetching || dashboardWarming) &&
       !view &&
       displayedDashboardLoadError === null ? (
         <DashboardSkeleton />
@@ -590,7 +602,15 @@ export function DashboardPage() {
                       isLoading={requestActivityQuery.isPending || requestActivityQuery.isFetching}
                     />
                   ) : (
-                    <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+                    <WeeklyCreditsPaceCard
+                      pace={selectedWeeklyPace}
+                      burnWindowMinutes={burnWindowMinutes}
+                      onBurnWindowChange={setBurnWindowMinutes}
+                      isLoading={projectionsQuery.isPending || projectionsWarming}
+                      error={projectionsQuery.data?.windowCompatible === false
+                        ? t("readSnapshot.incompatible")
+                        : projectionsWarming ? null : getErrorMessageOrNull(projectionsQuery.error)}
+                    />
                   )}
                 </div>
               ) : (
@@ -609,7 +629,6 @@ export function DashboardPage() {
               )}
             </>
           ) : null}
-          <ReadSnapshotStatus snapshot={overview?.snapshot} warming={isSnapshotWarming(dashboardQuery.error)} />
 
           <section aria-label={t("accounts.page.title")} className={fullscreenAccounts ? "flex min-h-0 flex-1 flex-col" : "space-y-4"}>
             <div className={cn(

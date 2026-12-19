@@ -7,7 +7,6 @@ from math import ceil, isfinite
 from typing import Literal
 
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
-from app.core.usage.depletion import EWMAState, ewma_update
 from app.core.utils.time import naive_utc_to_epoch
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.modules.accounts.schemas import AccountSummary
@@ -17,16 +16,22 @@ from app.modules.dashboard.schemas import (
     WeeklyCreditPaceStatus,
     WeeklyCreditResetEvent,
     WeeklyCreditRunwayStatus,
+    WeeklyPaceWindowMinutes,
+)
+from app.modules.dashboard.traffic_pace import (
+    TRAFFIC_PACE_WINDOWS,
+    PaceCalibration,
+    PaceTrafficWork,
+    traffic_burn_percent_per_hour,
 )
 
 PRO_WEEKLY_CAPACITY_CREDITS = PLAN_CAPACITY_CREDITS_SECONDARY["pro"]
-RECENT_BURN_WINDOW = timedelta(hours=6)
 FLEET_BURN_WINDOW = timedelta(hours=3)
+WEEKLY_PACE_WINDOWS: tuple[WeeklyPaceWindowMinutes, ...] = (5, 15, 60, 180)
 DEMAND_WINDOW = timedelta(days=7)
 RELIEF_COHORT_USED_PERCENT = 95.0
 RELIEF_CLUSTER_WINDOW = timedelta(hours=1)
 SATURATED_USED_PERCENT = 99.5
-TIGHT_MARGIN_HOURS = 24.0
 TIGHT_HEADROOM_PERCENT = 12.0
 MIN_FRESHNESS_SECONDS = 300.0
 FRESHNESS_MISSED_REFRESH_CYCLES = 3.0
@@ -47,7 +52,6 @@ class _PaceAccount:
     remaining_credits: float
     reset_at_ms: float
     window_ms: float
-    forecast_burn_rate_credits_per_hour: float | None
 
 
 @dataclass
@@ -76,6 +80,9 @@ def build_weekly_credit_pace(
     trailing_demand_used_percent_by_account: Mapping[str, float] | None = None,
     working_days: set[int] | None = None,
     smoothing_window_minutes: int = 30,
+    burn_window_minutes: WeeklyPaceWindowMinutes = 180,
+    traffic_calibrations: Mapping[str, PaceCalibration] | None = None,
+    traffic_work: Mapping[str, PaceTrafficWork] | None = None,
 ) -> WeeklyCreditPaceResponse | None:
     """Build server-side weekly quota pace from active, fresh weekly usage rows.
 
@@ -105,6 +112,12 @@ def build_weekly_credit_pace(
     total_expected_remaining_credits = 0.0
     scheduled_burn_rate_credits_per_hour = 0.0
     forecast_burn_rate_credits_per_hour = 0.0
+    traffic_rate = 0.0
+    calibrated_account_count = 0
+    calibration_minutes: list[float] = []
+    observed_request_count = 0
+    unpriced_request_count = 0
+    calibration_unpriced_count = 0
 
     for summary in account_summaries:
         account = accounts_by_id.get(summary.account_id)
@@ -116,6 +129,14 @@ def build_weekly_credit_pace(
         ):
             rows = secondary_history.get(summary.account_id, [])
             if any(row.recorded_at >= freshness_cutoff for row in rows):
+                return None
+        if account is not None and account.status in PACE_ELIGIBLE_ACCOUNT_STATUSES:
+            rows = secondary_history.get(summary.account_id, [])
+            # Neither an old cycle's balance nor a future snapshot is current headroom.
+            if any(row.recorded_at > now for row in rows) or (
+                summary.reset_at_secondary is not None
+                and naive_utc_to_epoch(summary.reset_at_secondary) * 1000.0 <= now_ms
+            ):
                 return None
         timing = _weekly_timing(summary, now_ms)
         if timing is None:
@@ -139,7 +160,7 @@ def build_weekly_credit_pace(
             working_days=working_days,
         )
         expected_remaining_credits = full_credits * (1.0 - used_schedule_fraction)
-        account_rate = _recent_burn_rate_credits_per_hour(rows, full_credits, now)
+        account_rate = _recent_burn_rate_credits_per_hour(rows, full_credits, now, burn_window_minutes)
         smoothed_remaining_credits = _smoothed_remaining_credits(
             rows=rows,
             full_credits=full_credits,
@@ -161,6 +182,20 @@ def build_weekly_credit_pace(
             rate_sample_count += 1
             forecast_burn_rate_credits_per_hour += account_rate
 
+        calibration = (traffic_calibrations or {}).get(summary.account_id)
+        work = (traffic_work or {}).get(summary.account_id)
+        estimated_percent = traffic_burn_percent_per_hour(calibration, work, burn_window_minutes)
+        # No local requests cannot explain positive directly observed external
+        # quota consumption. Keep that direct signal rather than hide it.
+        if estimated_percent is not None and (estimated_percent > 0 or account_rate == 0):
+            assert calibration is not None and work is not None
+            traffic_rate += estimated_percent * full_credits / 100
+            calibrated_account_count += 1
+            calibration_minutes.append((calibration.end - calibration.start).total_seconds() / 60)
+            observed_request_count += work.windows[burn_window_minutes].requests
+            unpriced_request_count += work.windows[burn_window_minutes].unpriced_requests
+            calibration_unpriced_count += work.calibration_unpriced_requests
+
         pace_accounts.append(
             _PaceAccount(
                 account_id=summary.account_id,
@@ -168,7 +203,6 @@ def build_weekly_credit_pace(
                 remaining_credits=actual_remaining_credits,
                 reset_at_ms=effective_reset_at_ms,
                 window_ms=window_ms,
-                forecast_burn_rate_credits_per_hour=account_rate,
             )
         )
 
@@ -183,7 +217,13 @@ def build_weekly_credit_pace(
     smoothed_delta_percent = smoothed_used_percent - scheduled_used_percent
     smoothed_schedule_gap_credits = max(0.0, total_expected_remaining_credits - total_smoothed_remaining_credits)
 
-    forecast_rate = forecast_burn_rate_credits_per_hour if rate_sample_count > 0 else None
+    observed_quota_rate = forecast_burn_rate_credits_per_hour if rate_sample_count == len(pace_accounts) else None
+    traffic_calibrated = (
+        burn_window_minutes in TRAFFIC_PACE_WINDOWS
+        and calibrated_account_count == len(pace_accounts)
+        and isfinite(traffic_rate)
+    )
+    forecast_rate = traffic_rate if traffic_calibrated else observed_quota_rate
     projection = _project_weekly_pool(pace_accounts, now_ms, forecast_rate)
     projected_shortfall_credits = projection.projected_shortfall_credits
     pace_multiplier = (
@@ -197,11 +237,8 @@ def build_weekly_credit_pace(
         else None
     )
     throttle_to_percent = (
-        _clamp((scheduled_burn_rate_credits_per_hour / forecast_rate) * 100.0, 0.0, 100.0)
-        if forecast_rate is not None
-        and forecast_rate > 0
-        and scheduled_burn_rate_credits_per_hour > 0
-        and projected_shortfall_credits > 0
+        _feasible_load_percent(pace_accounts, now_ms, forecast_rate)
+        if forecast_rate is not None and forecast_rate > 0 and projected_shortfall_credits > 0
         else None
     )
     reduce_by_percent = 100.0 - throttle_to_percent if throttle_to_percent is not None else None
@@ -212,19 +249,14 @@ def build_weekly_credit_pace(
 
     headroom_credits = total_actual_remaining_credits
     headroom_percent = 100.0 * headroom_credits / total_full_credits
-    recent_burn_rate = _fleet_recent_burn_rate_credits_per_hour(
-        pace_accounts,
-        secondary_history,
-        now,
-    )
+    recent_burn_rate = forecast_rate
     depletion_eta_hours = (
         headroom_credits / recent_burn_rate if recent_burn_rate is not None and recent_burn_rate > 0 else None
     )
     next_relief_in_hours, next_relief_credits = _next_relief(pace_accounts, now_ms)
     runway_status = _runway_status(
-        depletion_eta_hours=depletion_eta_hours,
-        next_relief_in_hours=next_relief_in_hours,
-        headroom_percent=headroom_percent,
+        projection=projection,
+        total_full_credits=total_full_credits,
     )
     saturated_account_count = sum(_used_percent(account) >= SATURATED_USED_PERCENT for account in pace_accounts)
     add_pro_accounts = None
@@ -242,6 +274,13 @@ def build_weekly_credit_pace(
             add_pro_accounts = ceil(demand_surplus_accounts)
 
     return WeeklyCreditPaceResponse(
+        burn_window_minutes=burn_window_minutes,
+        burn_rate_basis="traffic_calibrated" if traffic_calibrated else "quota",
+        observed_quota_burn_rate_credits_per_hour=observed_quota_rate,
+        burn_calibration_minutes=min(calibration_minutes) if traffic_calibrated else None,
+        burn_observed_request_count=observed_request_count if traffic_calibrated else None,
+        burn_unpriced_request_count=unpriced_request_count if traffic_calibrated else None,
+        burn_calibration_unpriced_request_count=calibration_unpriced_count if traffic_calibrated else None,
         total_full_credits=total_full_credits,
         total_actual_remaining_credits=total_actual_remaining_credits,
         total_expected_remaining_credits=total_expected_remaining_credits,
@@ -279,38 +318,12 @@ def build_weekly_credit_pace(
         account_count=len(pace_accounts),
         stale_account_count=stale_account_count,
         inactive_account_count=inactive_account_count,
-        confidence=_confidence(len(pace_accounts), rate_sample_count, stale_account_count),
+        confidence=(
+            ("low" if stale_account_count or unpriced_request_count or calibration_unpriced_count else "medium")
+            if traffic_calibrated
+            else _confidence(len(pace_accounts), rate_sample_count, stale_account_count)
+        ),
     )
-
-
-def _fleet_recent_burn_rate_credits_per_hour(
-    accounts: list[_PaceAccount],
-    secondary_history: dict[str, list[UsageHistory]],
-    now: datetime,
-) -> float | None:
-    window_start = now - FLEET_BURN_WINDOW
-    total_burn_credits = 0.0
-    considered_recorded_at: list[datetime] = []
-
-    for account in accounts:
-        rows = sorted(
-            (row for row in secondary_history.get(account.account_id, []) if window_start <= row.recorded_at <= now),
-            key=lambda row: row.recorded_at,
-        )
-        if len(rows) < 2:
-            continue
-
-        considered_recorded_at.extend(row.recorded_at for row in rows)
-        for previous, current in zip(rows, rows[1:]):
-            delta_percent = current.used_percent - previous.used_percent
-            if delta_percent > 0:
-                total_burn_credits += account.full_credits * delta_percent / 100.0
-
-    if not considered_recorded_at:
-        return None
-
-    observed_span_hours = (max(considered_recorded_at) - min(considered_recorded_at)).total_seconds() / 3600.0
-    return total_burn_credits / max(0.5, observed_span_hours)
 
 
 def _next_relief(accounts: list[_PaceAccount], now_ms: float) -> tuple[float, float]:
@@ -340,17 +353,10 @@ def _reset_events(accounts: list[_PaceAccount], now_ms: float) -> list[WeeklyCre
     ]
 
 
-def _runway_status(
-    *,
-    depletion_eta_hours: float | None,
-    next_relief_in_hours: float,
-    headroom_percent: float,
-) -> WeeklyCreditRunwayStatus:
-    if depletion_eta_hours is not None and depletion_eta_hours < next_relief_in_hours:
+def _runway_status(*, projection: _Projection, total_full_credits: float) -> WeeklyCreditRunwayStatus:
+    if projection.projected_depletion_hours is not None:
         return "runs_dry"
-    if (
-        depletion_eta_hours is not None and depletion_eta_hours - next_relief_in_hours < TIGHT_MARGIN_HOURS
-    ) or headroom_percent < TIGHT_HEADROOM_PERCENT:
+    if projection.projected_minimum_remaining_credits / total_full_credits * 100.0 < TIGHT_HEADROOM_PERCENT:
         return "tight"
     return "safe"
 
@@ -396,23 +402,45 @@ def _recent_burn_rate_credits_per_hour(
     rows: list[UsageHistory],
     full_credits: float,
     now: datetime,
+    window_minutes: WeeklyPaceWindowMinutes = 180,
 ) -> float | None:
-    recent_start = now - RECENT_BURN_WINDOW
-    recent_rows = [row for row in rows if row.recorded_at >= recent_start and row.recorded_at <= now]
-    if len(recent_rows) < 2:
+    window_start = now - timedelta(minutes=window_minutes)
+    observed = [row for row in rows if row.recorded_at <= now]
+    if len(observed) < 2 or observed[-1].recorded_at <= window_start:
         return None
-
-    state: EWMAState | None = None
-    for row in recent_rows:
-        state = ewma_update(
-            state,
-            row.used_percent,
-            float(naive_utc_to_epoch(row.recorded_at)),
-            reset_at=row.reset_at,
+    # Keep one boundary observation. Interpolation avoids attributing an entire
+    # interval's delta to a five-minute selection; unchanged samples cannot decay
+    # an elapsed-time average as they did the per-sample forecast EWMA.
+    start = 0
+    for index, row in enumerate(observed):
+        if row.recorded_at <= window_start:
+            start = index
+    recent = observed[start:]
+    if len(recent) < 2:
+        return None
+    used_percent = 0.0
+    covered_seconds = 0.0
+    latest_interval_usable = False
+    for previous, current in zip(recent, recent[1:]):
+        seconds = (current.recorded_at - previous.recorded_at).total_seconds()
+        overlap = (current.recorded_at - max(window_start, previous.recorded_at)).total_seconds()
+        window_changed = previous.window_minutes != current.window_minutes
+        reset_changed = (
+            previous.reset_at is not None
+            and current.reset_at is not None
+            and abs(current.reset_at - previous.reset_at) > 60
         )
-    if state is None or state.rate is None:
+        delta = current.used_percent - previous.used_percent
+        if seconds <= 0 or overlap <= 0:
+            continue
+        latest_interval_usable = not window_changed and not reset_changed and isfinite(delta) and delta >= 0
+        if latest_interval_usable:
+            covered_seconds += overlap
+            used_percent += delta * overlap / seconds
+    if not latest_interval_usable or covered_seconds <= 0:
         return None
-    return max(0.0, state.rate * full_credits * 36.0)
+    denominator = max(min(window_minutes * 60.0, 1800.0), covered_seconds)
+    return used_percent * full_credits * 36.0 / denominator
 
 
 def _smoothed_remaining_credits(
@@ -510,6 +538,19 @@ def _project_weekly_pool(
         projected_depletion_hours=None,
         projected_minimum_remaining_credits=minimum_remaining,
     )
+
+
+def _feasible_load_percent(accounts: list[_PaceAccount], now_ms: float, observed_rate: float) -> float:
+    # Feasibility is monotone in burn. Keep the lower bound safe even when the
+    # remaining pool cannot sustain its nominal full-week replacement rate.
+    lower, upper = 0.0, observed_rate
+    for _ in range(32):
+        trial = (lower + upper) / 2.0
+        if _project_weekly_pool(accounts, now_ms, trial).projected_depletion_hours is None:
+            lower = trial
+        else:
+            upper = trial
+    return lower / observed_rate * 100.0
 
 
 def _consume_balance(accounts: list[_SimulationAccount], amount_credits: float) -> None:

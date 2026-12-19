@@ -4,9 +4,9 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
-from sqlalchemy import Float, Result, bindparam, delete, text
+from sqlalchemy import CursorResult, Float, Result, bindparam, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config.settings import get_settings
@@ -175,7 +175,9 @@ _SQLITE_RENEW_SQL = text(
 # InnoDB row lock (``FOR UPDATE``) plus explicit INSERT/UPDATE, and the renewed
 # or acquired remaining lease is read on the database's own clock afterwards —
 # the same value the PostgreSQL/SQLite ``RETURNING`` forms yield.
-_MYSQL_REMAINING_SQL = text("SELECT TIMESTAMPDIFF(MICROSECOND, NOW(6), expires_at) FROM scheduler_leader WHERE id = :lease_id")
+_MYSQL_REMAINING_SQL = text(
+    "SELECT TIMESTAMPDIFF(MICROSECOND, NOW(6), expires_at) FROM scheduler_leader WHERE id = :lease_id"
+)
 
 
 def _mysql_ttl_microseconds(ttl: float) -> int:
@@ -211,7 +213,9 @@ def _mysql_acquire_sql(*, ttl_us: int, mariadb: bool) -> str:
     )
 
 
-async def _mysql_acquire_remaining(session: AsyncSession, *, leader_id: str, ttl: float, lease_id: int) -> float | None:
+async def _mysql_acquire_remaining(
+    session: AsyncSession, *, leader_id: str, ttl: float, lease_id: int = 1
+) -> float | None:
     ttl_us = _mysql_ttl_microseconds(ttl)
     # Single-statement conditional upsert: the guard lives inside the IF()
     # assignments, so there is no SELECT ... FOR UPDATE followed by INSERT
@@ -238,7 +242,9 @@ async def _mysql_acquire_remaining(session: AsyncSession, *, leader_id: str, ttl
     return None if row.remaining_us is None else float(row.remaining_us) / 1_000_000.0
 
 
-async def _mysql_renew_remaining(session: AsyncSession, *, leader_id: str, ttl: float, lease_id: int) -> float | None:
+async def _mysql_renew_remaining(
+    session: AsyncSession, *, leader_id: str, ttl: float, lease_id: int = 1
+) -> float | None:
     ttl_us = _mysql_ttl_microseconds(ttl)
     result = await session.execute(
         text(
@@ -248,7 +254,7 @@ async def _mysql_renew_remaining(session: AsyncSession, *, leader_id: str, ttl: 
         ),
         {"leader_id": leader_id, "lease_id": lease_id},
     )
-    if not result.rowcount:
+    if not cast(CursorResult[Any], result).rowcount:
         return None
     remaining = (await session.execute(_MYSQL_REMAINING_SQL, {"lease_id": lease_id})).scalar_one_or_none()
     return None if remaining is None else float(remaining) / 1_000_000.0
@@ -271,7 +277,7 @@ def _dialect_name(session: AsyncSession) -> str:
     return session.get_bind().dialect.name
 
 
-def _returned_remaining(result: Result[Any]) -> float | None:
+def _returned_remaining(result: Result[Any] | _EmulatedRemaining) -> float | None:
     """Return the DB-computed remaining lease seconds, or ``None`` on no-match.
 
     The acquire/renew statements ``RETURNING`` the affected row's remaining
@@ -352,7 +358,9 @@ class LeaderElection:
                 dialect = _dialect_name(session)
                 if is_mysql(dialect):
                     result = _EmulatedRemaining(
-                        await _mysql_acquire_remaining(session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id)
+                        await _mysql_acquire_remaining(
+                            session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id
+                        )
                     )
                 else:
                     acquire_sql = _SQLITE_ACQUIRE_SQL if dialect == "sqlite" else _POSTGRES_ACQUIRE_SQL
@@ -457,7 +465,9 @@ class LeaderElection:
             # and falls through to the lease-loss demotion below.
             dialect = _dialect_name(session)
             if is_mysql(dialect):
-                result = _EmulatedRemaining(await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id))
+                result = _EmulatedRemaining(
+                    await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id)
+                )
             else:
                 renew_sql = _SQLITE_RENEW_SQL if dialect == "sqlite" else _POSTGRES_RENEW_SQL
                 result = await session.execute(
@@ -1066,7 +1076,9 @@ class LeaderElection:
                 dialect = _dialect_name(session)
                 if is_mysql(dialect):
                     result = _EmulatedRemaining(
-                        await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id)
+                        await _mysql_renew_remaining(
+                            session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id
+                        )
                     )
                 else:
                     renew_sql = _SQLITE_RENEW_SQL if dialect == "sqlite" else _POSTGRES_RENEW_SQL

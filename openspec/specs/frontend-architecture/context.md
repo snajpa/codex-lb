@@ -150,3 +150,74 @@ The product-boundary regression renders the real `/dashboard` App route with the
 ## Import multiple auth files
 
 Sequential imports reuse the existing single-file request and refresh hook. A batch of A, B, C that fails on B retains B and C for retry and never resubmits A. Selection and submission are disabled while a request is in flight. The API and OAuth flows remain unchanged.
+## Prepared analytical views
+
+Dashboard and Reports distinguish cache preparation from actual data coverage.
+The page uses exact query identities and shared server generations, keeps usable
+same-key last-good values during refresh, and exposes detailed generated-at/stale/failure
+metadata through the API. Normal fresh UI stays quiet; only stale or failed refresh
+shows a concise delayed-update state. Changing a window is not a new sample-collection period, and changing
+filters or dates cannot label a prior response as the new result.
+
+For example, the dashboard receives all four averaging choices before the first
+selection click; five-minute selection and reload use the published five-minute
+member. Cold report reads show preparation and retry cheaply; unavailable older
+speed diagnostics remain a separate, disclosed coverage state.
+
+Dashboard HTTP/1.x responses close their connection after completion so future
+atomic switches cannot leave browser pools pinned to a retired generation.
+Inference, internal bridge, health, metrics, SCIM, HTTP/2 and WebSocket behavior
+is unchanged. A predecessor without this response policy still requires a real
+retained-browser audit; only proven UI-only connections may be reconnected,
+never arbitrary or inference sockets.
+
+Qualification separates real retained-TCP evidence from a later five-minute
+built-page test. A failed response-body capture during navigation is not a
+successful continuous-browser test. The normal-address cadence check verifies a
+new automatic generation and no selection-triggered HTTP calculation; transport
+and native coexistence are checked separately. See [`spec.md`](./spec.md).
+
+
+## Short-window calibrated traffic estimates
+
+### Purpose and rationale
+
+Rounded whole-percent provider counters can remain unchanged while hundreds of
+requests complete. The five- and fifteen-minute card therefore uses selected-window
+priced work, calibrated per account against a positive same-cycle quota change over
+at most three hours. This is an empirical estimate, not a fixed currency-to-credit
+conversion or a longer-window traffic rate under a short label. Normative behavior
+is in [spec.md](./spec.md), including the separate direct-observation contract.
+
+### Constraints and failure modes
+
+All fresh included accounts need a valid positive calibration episode. Resets,
+percentage corrections, expired resets and stale anchors invalidate the episode.
+Missing usage/cost on cancelled or failed requests is unknown, not free: API metadata
+records omitted counts for both intervals and low confidence. An all-unpriced current
+window cannot produce a fabricated estimate. One- and three-hour selections retain
+the direct quota calculation; all advice uses the same selected burn rate.
+
+### Example and operations
+
+If an account used ten percent of its quota across ten priced work units, one
+priced work unit in the selected five minutes estimates twelve percent per hour.
+A rounded-flat five-minute counter remains separately visible as a direct zero
+observation. The API retains the estimate basis, selected request count and calibration
+span; the card keeps approximate numeric formatting without explanatory paragraphs. Browser reads remain shared snapshot reads; a
+new release needs its own API, built-browser and native rollout qualification.
+
+## Minimal analytical presentation
+
+The Dashboard and Reports cleanup removes commentary rather than calculations.
+The averaging buttons, approximate numeric rates, reset-aware runway and existing
+unsupported-history states remain. Detailed freshness, calibration, request counts
+and omitted-work coverage stay in API metadata instead of new paragraphs.
+
+A healthy five-minute estimate therefore shows its existing approximate rate and
+controls without a request-count or calibration explanation. Fresh background
+refreshes do not add status text. Cold loading and delayed updates remain concise
+exceptional states, so removing commentary does not turn an error into success.
+This presentation-only boundary leaves accounting, prices, query identities,
+polling and shared snapshot production unchanged. See the requirements in
+[`spec.md`](./spec.md) for the testable behavior.

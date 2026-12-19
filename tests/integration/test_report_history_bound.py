@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.dialect_sql import is_mysql
 from app.db.models import RequestLog
 from app.db.session import SessionLocal, engine
 from app.modules.reports import repository as module
@@ -93,6 +94,9 @@ async def test_daily_history_bound_preserves_exact_results_timezone_and_original
 @pytest.mark.parametrize(
     "dialect,isolation,allowed",
     [
+        ("mysql", "REPEATABLE READ", True),
+        ("mysql", "READ COMMITTED", False),
+        ("mariadb", "SERIALIZABLE", True),
         ("postgresql", "REPEATABLE READ", True),
         ("postgresql", "READ COMMITTED", False),
         ("sqlite", "SERIALIZABLE", False),
@@ -111,8 +115,8 @@ async def test_bound_requires_a_real_repeatable_server_view(dialect, isolation, 
 
 @pytest.mark.asyncio
 async def test_late_historical_insert_does_not_invalidate_same_transaction_bound(db_setup):
-    if engine.dialect.name != "postgresql":
-        pytest.skip("Real PostgreSQL repeatable-view/backfill proof")
+    if not (is_mysql(engine.dialect.name) or engine.dialect.name == "postgresql"):
+        pytest.skip("Real PostgreSQL or MariaDB repeatable-view/backfill proof")
     async with SessionLocal() as writer:
         writer.add(RequestLog(request_id="known", model="m", status="success", requested_at=datetime(2026, 3, 30)))
         await writer.commit()
@@ -138,8 +142,8 @@ async def test_late_historical_insert_does_not_invalidate_same_transaction_bound
 
 @pytest.mark.asyncio
 async def test_report_worker_isolation_is_owned_and_restored(db_setup, monkeypatch):
-    if engine.dialect.name != "postgresql":
-        pytest.skip("Real PostgreSQL connection-isolation reset proof")
+    if not (is_mysql(engine.dialect.name) or engine.dialect.name == "postgresql"):
+        pytest.skip("Real PostgreSQL or MariaDB connection-isolation reset proof")
     from app.db.session import get_background_session
     from app.modules.read_snapshots import scheduler as scheduler_module
     from app.modules.read_snapshots.repository import SnapshotRepository

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, timedelta
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +63,7 @@ async def test_http_misses_never_run_collectors(async_client, db_setup, monkeypa
         response = await async_client.get(path)
         assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == "read_snapshot_warming"
+        assert response.headers["connection"] == "close"
     async with SessionLocal() as session:
         rows = (await session.execute(select(ReadSnapshot).where(ReadSnapshot.kind != "registry"))).scalars().all()
         assert rows
@@ -69,7 +71,7 @@ async def test_http_misses_never_run_collectors(async_client, db_setup, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_proactive_worker_warms_all_ranges_and_presets_before_http(async_client, db_setup, monkeypatch):
+async def test_proactive_worker_warms_all_windows_and_presets_before_http(async_client, db_setup, monkeypatch):
     worker = ReadSnapshotScheduler()
     await worker.leader.run_if_leader(worker.refresh_due)
     assert worker.leader.is_leader
@@ -83,9 +85,9 @@ async def test_proactive_worker_warms_all_ranges_and_presets_before_http(async_c
     ):
         for method in methods:
             monkeypatch.setattr(cls, method, forbidden)
-    for timeframe in ("1d", "7d", "30d"):
+    for timeframe, window in product(("1d", "7d", "30d"), (5, 15, 60, 180)):
         for endpoint in ("overview", "projections"):
-            response = await async_client.get(f"/api/dashboard/{endpoint}", params={"timeframe": timeframe})
+            response = await async_client.get(f"/api/dashboard/{endpoint}", params={"timeframe": timeframe, "burnWindowMinutes": window})
             assert response.status_code == 200, response.text
             assert response.json()["snapshot"]["generation"] == 1
             assert response.json()["snapshot"]["generatedAt"]
@@ -368,7 +370,7 @@ async def test_cached_dashboard_identity_is_redacted_per_request_not_in_storage(
                 ]
             }
         },
-        "projections": {"weeklyCreditPace": None},
+        "projections": {"weeklyCreditPaceWindows": {"5": None, "15": None, "60": None, "180": None}},
     }
     async with SessionLocal() as session:
         repository = SnapshotRepository(session)
@@ -376,7 +378,7 @@ async def test_cached_dashboard_identity_is_redacted_per_request_not_in_storage(
         assert generation is not None
         assert await repository.publish(key, generation, worker.leader, payload, interval_seconds=300, duration_ms=1)
     async with SessionLocal() as session:
-        viewer = await SnapshotReader(session).dashboard(timeframe="7d", redact_identity=True)
+        viewer = await SnapshotReader(session).dashboard(timeframe="7d", window=5, redact_identity=True)
     viewer_accounts = viewer["accounts"]
     assert isinstance(viewer_accounts, list)
     viewer_account = viewer_accounts[0]
@@ -384,7 +386,7 @@ async def test_cached_dashboard_identity_is_redacted_per_request_not_in_storage(
     assert viewer_account["email"] != "private@example.com"
     assert viewer_account["workspaceId"] is None
     async with SessionLocal() as session:
-        owner = await SnapshotReader(session).dashboard(timeframe="7d")
+        owner = await SnapshotReader(session).dashboard(timeframe="7d", window=5)
     owner_accounts = owner["accounts"]
     assert isinstance(owner_accounts, list)
     owner_account = owner_accounts[0]
@@ -535,6 +537,59 @@ async def test_long_report_discloses_retained_scope_history_and_http_query_budge
         name in sql for sql in statements for name in ("usage_history", "request_logs", "request_report_hourly_rollups")
     )
     assert len(statements) <= 12, statements
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", ["+02:00", "-05:00"])
+async def test_mysql_fence_uses_same_session_clock_as_lease(db_setup, monkeypatch, offset):
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app.core.config.settings import get_settings
+    from app.core.scheduling import leader_election
+
+    url = get_settings().database_url
+    if not url.startswith(("mysql", "mariadb")):
+        pytest.skip("MySQL session-timezone regression; run in the MariaDB leg")
+    isolated = create_async_engine(url, poolclass=NullPool)
+
+    @asynccontextmanager
+    async def session_scope():
+        async with AsyncSession(isolated, expire_on_commit=False) as session:
+            await session.execute(text("SET SESSION time_zone = :offset"), {"offset": offset})
+            await session.commit()
+            yield session
+
+    monkeypatch.setattr(leader_election, "get_background_session", session_scope)
+    leader = LeaderElection(lease_id=100 + SCHEMA_VERSION)
+    try:
+        assert await leader.try_acquire()
+        async with session_scope() as session:
+            repository = SnapshotRepository(session)
+            key = await repository.register("dashboard", {})
+            generation = await repository.claim(key, leader)
+            assert generation is not None
+            assert generation == 1  # A negative session offset must not appear expired.
+            assert await repository.publish(
+                key, generation, leader, {"value": "good"}, interval_seconds=300, duration_ms=1
+            )
+            await session.execute(
+                text(f"UPDATE scheduler_leader SET expires_at=NOW(6)-INTERVAL 1 SECOND WHERE id={100 + SCHEMA_VERSION}")
+            )
+            await session.commit()
+            # A positive session offset must not extend an actually expired lease.
+            assert not await repository.publish(
+                key, generation, leader, {"value": "late"}, interval_seconds=300, duration_ms=1
+            )
+            value = await repository.read(key, interval_seconds=300)
+            assert value is not None
+            assert value.payload == {"value": "good"}
+    finally:
+        await leader.release()
+        await isolated.dispose()
 
 
 @pytest.mark.asyncio

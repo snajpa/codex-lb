@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth.dashboard_access import DashboardPrincipal, Permission
 from app.core.auth.dependencies import (
@@ -11,17 +12,27 @@ from app.core.auth.dependencies import (
     validate_dashboard_session,
 )
 from app.core.openai.model_registry import get_model_registry, is_public_model
-from app.db.session import detach_session_objects, get_background_session
+from app.db.session import detach_session_objects, get_background_session, get_session
 from app.dependencies import DashboardContext, get_dashboard_context
 from app.modules.dashboard.schemas import (
     DashboardOverviewResponse,
     DashboardOverviewTimeframeKey,
     DashboardProjectionsResponse,
     DashboardRequestActivityResponse,
+    WeeklyPaceWindowMinutes,
 )
 from app.modules.model_sources.catalog import source_models_to_upstream_models
 from app.modules.model_sources.repository import ModelSourcesRepository
 from app.modules.read_snapshots.service import SnapshotReader
+
+
+def _parse_burn_window_minutes(
+    burn_window_minutes: int = Query(180, alias="burnWindowMinutes", json_schema_extra={"enum": [5, 15, 60, 180]}),
+) -> WeeklyPaceWindowMinutes:
+    if burn_window_minutes not in (5, 15, 60, 180):
+        raise HTTPException(status_code=422, detail="burnWindowMinutes must be 5, 15, 60 or 180")
+    return burn_window_minutes
+
 
 router = APIRouter(
     prefix="/api",
@@ -38,15 +49,18 @@ router = APIRouter(
 async def get_overview(
     timeframe: DashboardOverviewTimeframeKey = Query("7d"),
     timezone_hint: str | None = Query(None, alias="timezone", max_length=100),
+    burn_window_minutes: WeeklyPaceWindowMinutes = Depends(_parse_burn_window_minutes),
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
-    context: DashboardContext = Depends(get_dashboard_context),
+    session: AsyncSession = Depends(get_session),
+    reports_timezone: str | None = Header(None, alias="X-Reports-Timezone"),
 ) -> DashboardOverviewResponse:
-    payload = await SnapshotReader(context.session).dashboard(
+    value = await SnapshotReader(session).dashboard(
         timeframe=timeframe,
+        window=burn_window_minutes,
         redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
-        timezone_hint=timezone_hint,
+        timezone_hint=timezone_hint or reports_timezone,
     )
-    return DashboardOverviewResponse.model_validate(payload)
+    return DashboardOverviewResponse.model_validate(value)
 
 
 @router.get(
@@ -55,10 +69,15 @@ async def get_overview(
     dependencies=[Depends(require_dashboard_permission(Permission.ACCOUNTS_READ))],
 )
 async def get_projections(
-    context: DashboardContext = Depends(get_dashboard_context),
+    burn_window_minutes: WeeklyPaceWindowMinutes = Depends(_parse_burn_window_minutes),
+    session: AsyncSession = Depends(get_session),
+    reports_timezone: str | None = Header(None, alias="X-Reports-Timezone"),
 ) -> DashboardProjectionsResponse:
-    payload = await SnapshotReader(context.session).dashboard(timeframe=None)
-    return DashboardProjectionsResponse.model_validate(payload)
+    value = await SnapshotReader(session).dashboard(
+        timeframe=None, window=burn_window_minutes, timezone_hint=reports_timezone
+    )
+    return DashboardProjectionsResponse.model_validate(value)
+
 
 
 @router.get(

@@ -320,7 +320,7 @@ export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
       ) : null}
 
       <div className="flex items-center justify-end gap-3">
-        {reportsQuery.data?.generatedAt ? (
+        {reportsQuery.data?.generatedAt && !reportsQuery.data.snapshot ? (
           <span className="text-xs text-muted-foreground">
             {t("reports.asOf", {
               time: formatDateTimeInline(reportsQuery.data.generatedAt, dateDisplayFormat),

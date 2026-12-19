@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import List, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.modules.accounts.schemas import AccountSummary
 from app.modules.read_snapshots.schemas import ReadSnapshotMetadata
@@ -73,6 +73,7 @@ class DepletionResponse(DashboardModel):
 WeeklyCreditPaceStatus = Literal["behind", "on_track", "ahead", "danger"]
 WeeklyCreditPaceConfidence = Literal["high", "medium", "low"]
 WeeklyCreditRunwayStatus = Literal["safe", "tight", "runs_dry"]
+WeeklyPaceWindowMinutes = Literal[5, 15, 60, 180]
 
 
 class WeeklyCreditResetEvent(DashboardModel):
@@ -90,6 +91,13 @@ class WeeklyCreditApiKeyAttribution(DashboardModel):
 
 
 class WeeklyCreditPaceResponse(DashboardModel):
+    burn_window_minutes: WeeklyPaceWindowMinutes = 180
+    burn_rate_basis: Literal["quota", "traffic_calibrated"] = "quota"
+    observed_quota_burn_rate_credits_per_hour: float | None = None
+    burn_calibration_minutes: float | None = None
+    burn_observed_request_count: int | None = None
+    burn_unpriced_request_count: int | None = None
+    burn_calibration_unpriced_request_count: int | None = None
     total_full_credits: float
     total_actual_remaining_credits: float
     total_expected_remaining_credits: float
@@ -176,11 +184,22 @@ class DashboardOverviewResponse(DashboardModel):
 
 class DashboardProjectionsResponse(DashboardModel):
     snapshot: ReadSnapshotMetadata | None = None
+    weekly_credit_pace_windows: dict[WeeklyPaceWindowMinutes, WeeklyCreditPaceResponse | None] = Field(
+        default_factory=dict
+    )
     depletion_primary: DepletionResponse | None = None
     depletion_secondary: DepletionResponse | None = None
     weekly_credit_pace: WeeklyCreditPaceResponse | None = None
     quota_burn: list[AccountQuotaBurnResponse] = Field(default_factory=list)
 
+    @field_validator("weekly_credit_pace_windows", mode="before")
+    @classmethod
+    def parse_persisted_window_keys(cls, value: object) -> object:
+        # JSON object keys are strings; Literal[int] intentionally does not
+        # coerce them. Only the supported contract values may be restored.
+        if isinstance(value, dict):
+            return {int(key) if key in ("5", "15", "60", "180") else key: item for key, item in value.items()}
+        return value
 
 class DashboardRequestActivityDay(DashboardModel):
     date: str

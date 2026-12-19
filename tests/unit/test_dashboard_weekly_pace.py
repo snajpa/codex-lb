@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import cast
+from typing import TypedDict, cast
 
 import pytest
 from sqlalchemy import Table
@@ -11,6 +11,7 @@ from app.db.models import Account, AccountStatus, ApiKey, RequestLog, UsageHisto
 from app.db.session import SessionLocal
 from app.modules.accounts.schemas import AccountSummary
 from app.modules.dashboard.repository import DashboardRepository
+from app.modules.dashboard.schemas import WeeklyPaceWindowMinutes
 from app.modules.dashboard.weekly_pace import PRO_WEEKLY_CAPACITY_CREDITS, build_weekly_credit_pace
 
 NOW = datetime(2026, 8, 17, 12, 0, 0)
@@ -64,12 +65,20 @@ def _three_hour_history(account_id: str, *, final_used_percent: float, hourly_de
     return [_row(account_id, value, NOW - timedelta(minutes=offset)) for value, offset in zip(values, offsets)]
 
 
+class _BurnWindowArguments(TypedDict, total=False):
+    burn_window_minutes: WeeklyPaceWindowMinutes
+
+
 def _build(
     summaries: list[AccountSummary],
     histories: dict[str, list[UsageHistory]],
     *,
     trailing_demand_used_percent_by_account: dict[str, float] | None = None,
+    burn_window_minutes: WeeklyPaceWindowMinutes | None = None,
 ):
+    window_argument: _BurnWindowArguments = (
+        {} if burn_window_minutes is None else {"burn_window_minutes": burn_window_minutes}
+    )
     pace = build_weekly_credit_pace(
         accounts=[_account(summary.account_id) for summary in summaries],
         account_summaries=summaries,
@@ -77,6 +86,7 @@ def _build(
         now=NOW,
         usage_refresh_interval_seconds=60,
         trailing_demand_used_percent_by_account=trailing_demand_used_percent_by_account,
+        **window_argument,
     )
     assert pace is not None
     return pace
@@ -86,8 +96,8 @@ def _build(
     ("used_percent", "reset_in_hours", "hourly_delta", "runway_status", "legacy_status"),
     [
         (90.0, 5.0, 10.0, "runs_dry", "danger"),
-        (80.0, 1.0, 10.0, "tight", "ahead"),
-        (20.0, 1.0, 1.0, "safe", "on_track"),
+        (80.0, 1.0, 0.55, "tight", "ahead"),
+        (20.0, 1.0, 0.1, "safe", "on_track"),
     ],
 )
 def test_weekly_pace_verdict_branches_and_legacy_status_mapping(
@@ -227,7 +237,7 @@ def test_weekly_pace_recent_burn_skips_reset_delta() -> None:
         },
     )
 
-    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(0.0)
+    assert pace.burn_rate_recent_credits_per_hour is None
 
 
 def test_weekly_pace_recent_burn_ignores_single_sample_accounts() -> None:
@@ -520,3 +530,235 @@ def test_weekly_pace_is_unchanged_by_ewma_tail_cap_under_fleet_burn_floor() -> N
     assert full_pace.burn_rate_recent_credits_per_hour is not None
     assert full_pace.burn_rate_recent_credits_per_hour > 0
     _assert_close(tail_pace.model_dump(), full_pace.model_dump())
+
+
+@pytest.mark.parametrize(("minutes", "expected_rate"), [(5, 6048), (15, 4032), (60, 1512), (180, 672)])
+def test_selected_window_drives_displayed_burn_and_forecast(
+    minutes: WeeklyPaceWindowMinutes, expected_rate: float
+) -> None:
+    account_id = "selected-window"
+    rows = [
+        _row(account_id, used, NOW - timedelta(minutes=offset))
+        for offset, used in [(180, 10), (60, 11), (15, 12), (5, 13), (0, 14)]
+    ]
+    pace = _build(
+        [_summary(account_id, used_percent=14, reset_in_hours=145)], {account_id: rows}, burn_window_minutes=minutes
+    )
+    assert pace.burn_window_minutes == minutes
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(expected_rate)
+    assert pace.forecast_burn_rate_credits_per_hour == pytest.approx(expected_rate)
+    assert pace.depletion_eta_hours == pytest.approx(pace.headroom_credits / expected_rate)
+    assert pace.pace_multiplier == pytest.approx(expected_rate / pace.scheduled_burn_rate_credits_per_hour)
+
+
+def test_repeated_unchanged_snapshots_do_not_decay_forecast() -> None:
+    account_id = "sample-cadence"
+    summary = _summary(account_id, used_percent=14, reset_in_hours=145)
+    baseline = [
+        _row(account_id, 10, NOW - timedelta(hours=3)),
+        _row(account_id, 14, NOW - timedelta(minutes=10)),
+        _row(account_id, 14, NOW),
+    ]
+    dense = baseline[:2] + [_row(account_id, 14, NOW - timedelta(seconds=seconds)) for seconds in range(599, -1, -1)]
+    sparse_pace = _build([summary], {account_id: baseline})
+    dense_pace = _build([summary], {account_id: dense})
+    assert dense_pace.forecast_burn_rate_credits_per_hour == pytest.approx(672)
+    assert dense_pace.forecast_burn_rate_credits_per_hour == pytest.approx(
+        sparse_pace.forecast_burn_rate_credits_per_hour
+    )
+    assert dense_pace.forecast_burn_rate_credits_per_hour == dense_pace.burn_rate_recent_credits_per_hour
+
+
+def test_five_minute_clips_boundary_interval_without_thirty_minute_dilution() -> None:
+    account_id = "boundary-window"
+    rows = [_row(account_id, 10, NOW - timedelta(minutes=10)), _row(account_id, 12, NOW)]
+    pace = _build(
+        [_summary(account_id, used_percent=12, reset_in_hours=145)], {account_id: rows}, burn_window_minutes=5
+    )
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(6048)
+
+
+def test_incomplete_pool_observations_do_not_report_partial_fleet_burn() -> None:
+    summaries = [_summary(name, used_percent=14, reset_in_hours=145) for name in ("covered", "missing")]
+    histories = {
+        "covered": [_row("covered", 10, NOW - timedelta(minutes=1)), _row("covered", 14, NOW)],
+        "missing": [_row("missing", 14, NOW)],
+    }
+    pace = _build(summaries, histories, burn_window_minutes=5)
+    assert pace.burn_rate_recent_credits_per_hour is None
+    assert pace.forecast_burn_rate_credits_per_hour is None
+    assert pace.depletion_eta_hours is None
+    assert pace.throttle_to_percent is None
+
+
+@pytest.mark.parametrize("change", ["decrease", "reset", "duration"])
+def test_quota_discontinuities_do_not_create_burn(change: str) -> None:
+    account_id = "discontinuity"
+    previous = _row(account_id, 10, NOW - timedelta(minutes=1))
+    current = _row(account_id, 12, NOW)
+    if change == "decrease":
+        current.used_percent = 1
+    elif change == "reset":
+        current.reset_at = cast(int, previous.reset_at) + 604800
+    else:
+        current.window_minutes = 300
+    pace = _build(
+        [_summary(account_id, used_percent=current.used_percent, reset_in_hours=145)],
+        {account_id: [previous, current]},
+        burn_window_minutes=5,
+    )
+    assert pace.burn_rate_recent_credits_per_hour is None
+    assert pace.forecast_burn_rate_credits_per_hour is None
+
+
+def test_reset_countdown_jitter_does_not_hide_real_burn() -> None:
+    account_id = "countdown-jitter"
+    previous = _row(account_id, 10, NOW - timedelta(minutes=1))
+    current = _row(account_id, 11, NOW)
+    current.reset_at = cast(int, previous.reset_at) + 1
+    pace = _build(
+        [_summary(account_id, used_percent=11, reset_in_hours=145)],
+        {account_id: [previous, current]},
+        burn_window_minutes=5,
+    )
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(6048)
+
+
+@pytest.mark.parametrize("change", ["decrease", "reset", "duration"])
+def test_discontinuous_account_prevents_partial_fleet_forecast(change: str) -> None:
+    summaries = [_summary(name, used_percent=14, reset_in_hours=145) for name in ("covered", "discontinuous")]
+    previous = _row("discontinuous", 12, NOW - timedelta(minutes=1))
+    current = _row("discontinuous", 14, NOW)
+    if change == "decrease":
+        previous.used_percent = 90
+    elif change == "reset":
+        current.reset_at = cast(int, previous.reset_at) + 604800
+    else:
+        current.window_minutes = 300
+    pace = _build(
+        summaries,
+        {
+            "covered": [_row("covered", 10, NOW - timedelta(minutes=1)), _row("covered", 14, NOW)],
+            "discontinuous": [previous, current],
+        },
+        burn_window_minutes=5,
+    )
+    assert pace.burn_rate_recent_credits_per_hour is None
+    assert pace.forecast_burn_rate_credits_per_hour is None
+    assert pace.depletion_eta_hours is None
+    assert pace.throttle_to_percent is None
+
+
+def test_stable_unchanged_interval_remains_measured_zero() -> None:
+    account_id = "stable-no-change"
+    pace = _build(
+        [_summary(account_id, used_percent=14, reset_in_hours=145)],
+        {
+            account_id: [_row(account_id, 14, NOW - timedelta(minutes=1)), _row(account_id, 14, NOW)],
+        },
+        burn_window_minutes=5,
+    )
+    assert pace.burn_rate_recent_credits_per_hour == 0
+    assert pace.forecast_burn_rate_credits_per_hour == 0
+    assert pace.depletion_eta_hours is None
+
+
+def test_throttle_respects_remaining_budget_before_reset() -> None:
+    name = "limited-budget"
+    pace = _build(
+        [_summary(name, used_percent=90, reset_in_hours=100)],
+        {name: [_row(name, 84, NOW - timedelta(hours=3)), _row(name, 90, NOW)]},
+    )
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(1008)
+    assert pace.projected_depletion_hours == pytest.approx(5)
+    assert pace.runway_status == "runs_dry"
+    assert pace.throttle_to_percent is not None
+    # 5040 remaining / 100 hours = 50.4/h, rather than nominal 300/h.
+    assert pace.throttle_to_percent == pytest.approx(5, abs=1e-7)
+    advised_rate = 1008 * pace.throttle_to_percent / 100
+    assert advised_rate <= 50.4
+    assert advised_rate * 100 <= pace.headroom_credits
+
+
+def test_earlier_noncohort_refill_prevents_false_exhaustion() -> None:
+    summaries = [
+        _summary("saturated-later", used_percent=99, reset_in_hours=100),
+        _summary("available-earlier", used_percent=80, reset_in_hours=1),
+    ]
+    histories = {
+        summary.account_id: [
+            _row(summary.account_id, used - 1.5, NOW - timedelta(hours=3)),
+            _row(summary.account_id, used, NOW),
+        ]
+        for summary, used in zip(summaries, [99, 80])
+    }
+    pace = _build(summaries, histories)
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(504)
+    assert pace.depletion_eta_hours == pytest.approx(21)
+    assert pace.next_relief_in_hours == pytest.approx(100)  # Informational saturated cohort.
+    assert pace.projected_depletion_hours is None
+    assert pace.projected_minimum_remaining_credits == pytest.approx(1008)
+    assert pace.runway_status == "tight"
+    assert pace.throttle_to_percent is None
+
+
+def test_exhaustion_after_first_refill_is_not_safe() -> None:
+    name = "later-exhaustion"
+    # 500/h; first reset restores 50400 after one hour, then lasts 100.8h.
+    pace = _build(
+        [_summary(name, used_percent=50, reset_in_hours=1)],
+        {name: [_row(name, 50 - 1500 / 504, NOW - timedelta(hours=3)), _row(name, 50, NOW)]},
+    )
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(500)
+    assert pace.depletion_eta_hours == pytest.approx(50.4)
+    assert pace.projected_depletion_hours == pytest.approx(101.8)
+    assert pace.runway_status == "runs_dry"
+    assert pace.throttle_to_percent is not None
+    assert pace.throttle_to_percent == pytest.approx(60, abs=1e-7)
+
+
+def test_discontinuity_gap_is_not_counted_as_zero_burn_time() -> None:
+    name = "reset-gap"
+    rows = [_row(name, 99, NOW - timedelta(hours=3)), _row(name, 1, NOW - timedelta(hours=1)), _row(name, 2, NOW)]
+    rows[0].reset_at = int(naive_utc_to_epoch(NOW - timedelta(hours=2)))
+    for row in rows[1:]:
+        row.reset_at = int(naive_utc_to_epoch(NOW + timedelta(hours=166)))
+    pace = _build([_summary(name, used_percent=2, reset_in_hours=166, capacity=189000)], {name: rows})
+    assert pace.burn_rate_recent_credits_per_hour == pytest.approx(1890)
+    assert pace.depletion_eta_hours == pytest.approx(98)
+    assert pace.runway_status == "runs_dry"
+
+
+def test_pre_reset_zero_does_not_measure_new_cycle_burn() -> None:
+    name = "new-cycle-singleton"
+    rows = [_row(name, 99, NOW - timedelta(hours=3)), _row(name, 99, NOW - timedelta(minutes=150)), _row(name, 10, NOW)]
+    rows[-1].reset_at = int(naive_utc_to_epoch(NOW + timedelta(hours=166)))
+    pace = _build([_summary(name, used_percent=10, reset_in_hours=166)], {name: rows})
+    assert pace.burn_rate_recent_credits_per_hour is None
+    assert pace.forecast_burn_rate_credits_per_hour is None
+    assert pace.throttle_to_percent is None
+
+
+@pytest.mark.parametrize("invalid", ["expired", "future"])
+def test_unavailable_cycle_balance_never_becomes_partial_fleet_pace(invalid: str) -> None:
+    summaries = [
+        _summary("current", used_percent=50, reset_in_hours=100),
+        _summary("invalid", used_percent=100, reset_in_hours=100),
+    ]
+    histories = {
+        "current": [_row("current", 44, NOW - timedelta(hours=3)), _row("current", 50, NOW)],
+        "invalid": [_row("invalid", 94, NOW - timedelta(hours=3)), _row("invalid", 100, NOW - timedelta(minutes=1))],
+    }
+    if invalid == "expired":
+        summaries[1].reset_at_secondary = NOW - timedelta(seconds=30)
+        histories["invalid"][-1].reset_at = int(naive_utc_to_epoch(NOW - timedelta(seconds=30)))
+    else:
+        histories["invalid"][-1].recorded_at = NOW + timedelta(seconds=60)
+    pace = build_weekly_credit_pace(
+        accounts=[_account(s.account_id) for s in summaries],
+        account_summaries=summaries,
+        secondary_history=histories,
+        now=NOW,
+        usage_refresh_interval_seconds=60,
+    )
+    assert pace is None

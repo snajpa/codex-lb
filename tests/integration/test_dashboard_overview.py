@@ -12,6 +12,7 @@ from app.db.models import Account, AccountStatus, ApiKey, RequestLog
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.schemas import AccountSummary
+from app.modules.dashboard.repository import DashboardRepository
 from app.modules.dashboard.weekly_pace import _weekly_timing
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import UsageRepository
@@ -44,6 +45,7 @@ async def test_dashboard_percentage_burn_survives_unknown_promax_allowance(
                 reset_at=reset,
                 recorded_at=now - timedelta(minutes=minutes),
             )
+    await prepare_read_snapshot(f"/api/dashboard/{endpoint}")
     response = await async_client.get(f"/api/dashboard/{endpoint}")
     assert response.status_code == 200
     payload = response.json()
@@ -98,6 +100,7 @@ async def test_dashboard_recent_spend_is_not_the_seven_day_average(async_client,
                 )
             )
         await session.commit()
+    await prepare_read_snapshot("/api/dashboard/overview?timeframe=7d")
     response = await async_client.get("/api/dashboard/overview?timeframe=7d")
     assert response.status_code == 200
     projection = response.json().get("apiSpendProjection")
@@ -372,6 +375,7 @@ async def test_dashboard_omits_fleet_pace_with_reported_max_secondary_usage(
                 recorded_at=now - timedelta(minutes=1),
             )
 
+    await prepare_read_snapshot(endpoint)
     response = await async_client.get(endpoint)
 
     assert response.status_code == 200
@@ -1743,6 +1747,52 @@ async def test_dashboard_overview_exposes_zero_previous_window_totals_when_full_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["overview", "projections"])
+@pytest.mark.parametrize(("minutes", "expected_rate"), [(5, 6048), (15, 4032), (60, 1512), (180, 672)])
+async def test_dashboard_selected_burn_window_contract(
+    async_client, db_setup, monkeypatch, route, minutes, expected_rate
+):
+    now = utcnow().replace(microsecond=0)
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: now)
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("window-api", "window@example.com", plan_type="pro"))
+        repo = UsageRepository(session)
+        for offset, used in [(180, 10), (60, 11), (15, 12), (5, 13), (0, 14)]:
+            await repo.add_entry(
+                "window-api",
+                used,
+                window="secondary",
+                recorded_at=now - timedelta(minutes=offset),
+                window_minutes=10080,
+                reset_at=int(naive_utc_to_epoch(now + timedelta(hours=145))),
+            )
+    await prepare_read_snapshot(f"/api/dashboard/{route}", params={"burnWindowMinutes": minutes})
+    response = await async_client.get(f"/api/dashboard/{route}", params={"burnWindowMinutes": minutes})
+    assert response.status_code == 200, response.text
+    pace = response.json()["weeklyCreditPace"]
+    assert pace["burnWindowMinutes"] == minutes
+    assert pace["burnRateRecentCreditsPerHour"] == pytest.approx(expected_rate)
+    assert pace["forecastBurnRateCreditsPerHour"] == pytest.approx(expected_rate)
+    assert pace["depletionEtaHours"] == pytest.approx(pace["headroomCredits"] / expected_rate)
+    if route == "projections":
+        windows = response.json()["weeklyCreditPaceWindows"]
+        assert set(windows) == {"5", "15", "60", "180"}
+        for window, expected in [(5, 6048), (15, 4032), (60, 1512), (180, 672)]:
+            assert windows[str(window)]["burnWindowMinutes"] == window
+            assert windows[str(window)]["burnRateRecentCreditsPerHour"] == pytest.approx(expected)
+        assert windows[str(minutes)] == pace
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["overview", "projections"])
+@pytest.mark.parametrize("minutes", ["0", "1", "30", "181", "1.5", "invalid"])
+async def test_dashboard_rejects_unsupported_burn_window(async_client, db_setup, route, minutes):
+    await prepare_read_snapshot(f"/api/dashboard/{route}", params={"burnWindowMinutes": minutes})
+    response = await async_client.get(f"/api/dashboard/{route}", params={"burnWindowMinutes": minutes})
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["/api/dashboard/overview", "/api/dashboard/projections"])
 async def test_calibrated_promax_restores_upstream_credit_runway(async_client, db_setup, monkeypatch, endpoint):
     now = datetime(2026, 8, 17, 12)
@@ -1760,6 +1810,7 @@ async def test_calibrated_promax_restores_upstream_credit_runway(async_client, d
                 reset_at=reset_at,
                 recorded_at=now - timedelta(minutes=minutes),
             )
+    await prepare_read_snapshot(endpoint)
     response = await async_client.get(endpoint)
     assert response.status_code == 200
     payload = response.json()
@@ -1774,3 +1825,129 @@ async def test_calibrated_promax_restores_upstream_credit_runway(async_client, d
     assert pace["totalActualRemainingCredits"] == pytest.approx(151200.0)
     assert pace["burnRateRecentCreditsPerHour"] > 0
     assert pace["depletionEtaHours"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["overview", "projections"])
+async def test_dashboard_throttle_is_feasible_before_next_reset(async_client, db_setup, monkeypatch, route):
+    now = utcnow().replace(microsecond=0)
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: now)
+    reset = int(naive_utc_to_epoch(now + timedelta(hours=100)))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("remaining-budget", "budget@example.test", "pro"))
+        usage = UsageRepository(session)
+        for offset, percent in [(180, 84), (0, 90)]:
+            await usage.add_entry(
+                "remaining-budget",
+                percent,
+                window="secondary",
+                window_minutes=10080,
+                reset_at=reset,
+                recorded_at=now - timedelta(minutes=offset),
+            )
+    await prepare_read_snapshot(f"/api/dashboard/{route}")
+    response = await async_client.get(f"/api/dashboard/{route}")
+    assert response.status_code == 200
+    pace = response.json()["weeklyCreditPace"]
+    assert pace["runwayStatus"] == "runs_dry"
+    assert pace["headroomCredits"] == pytest.approx(5040)
+    assert pace["burnRateRecentCreditsPerHour"] == pytest.approx(1008)
+    assert pace["projectedDepletionHours"] == pytest.approx(5)
+    assert pace["throttleToPercent"] == pytest.approx(5, abs=1e-7)
+    recommended = pace["burnRateRecentCreditsPerHour"] * pace["throttleToPercent"] / 100
+    assert recommended * 100 <= pace["headroomCredits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["overview", "projections"])
+async def test_dashboard_expired_weekly_balance_is_unavailable(async_client, db_setup, monkeypatch, route):
+    now = utcnow().replace(microsecond=0)
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: now)
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("expired-week", "expired@example.test", "pro"))
+        usage = UsageRepository(session)
+        for offset, percent in [(180, 94), (1, 100)]:
+            await usage.add_entry(
+                "expired-week",
+                percent,
+                window="secondary",
+                window_minutes=10080,
+                reset_at=int(naive_utc_to_epoch(now - timedelta(seconds=30))),
+                recorded_at=now - timedelta(minutes=offset),
+            )
+    await prepare_read_snapshot(f"/api/dashboard/{route}")
+    response = await async_client.get(f"/api/dashboard/{route}")
+    assert response.status_code == 200
+    assert response.json()["weeklyCreditPace"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["overview", "projections"])
+async def test_dashboard_accepts_quota_ingested_during_read(async_client, db_setup, monkeypatch, route):
+    started = utcnow().replace(microsecond=0)
+    arrival = started + timedelta(milliseconds=1)
+    evaluated = started + timedelta(milliseconds=2)
+    clocks = iter([started, evaluated])
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: next(clocks, evaluated))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("overlap-ingest", "overlap@example.test", "pro"))
+        usage = UsageRepository(session)
+        for recorded, percent in [(started - timedelta(hours=3), 84), (arrival, 90)]:
+            await usage.add_entry(
+                "overlap-ingest",
+                percent,
+                window="secondary",
+                window_minutes=10080,
+                reset_at=int(naive_utc_to_epoch(started + timedelta(hours=100))),
+                recorded_at=recorded,
+            )
+    await prepare_read_snapshot(f"/api/dashboard/{route}")
+    response = await async_client.get(f"/api/dashboard/{route}")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["weeklyCreditPace"] is not None
+    assert payload["weeklyCreditPace"]["burnRateRecentCreditsPerHour"] == pytest.approx(1008, abs=0.001)
+    assert payload["quotaBurn"]
+    for burn in payload["quotaBurn"]:
+        assert datetime.fromisoformat(burn["generatedAt"].replace("Z", "+00:00")).replace(tzinfo=None) == evaluated
+
+
+@pytest.mark.asyncio
+async def test_eager_weekly_windows_do_not_repeat_history_reads(async_client, db_setup, monkeypatch):
+    now = utcnow().replace(microsecond=0)
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: now)
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("eager-pool", "eager@example.test", "pro"))
+        usage = UsageRepository(session)
+        for offset, percent in [(180, 10), (60, 11), (15, 12), (5, 13), (0, 14)]:
+            await usage.add_entry(
+                "eager-pool",
+                percent,
+                window="secondary",
+                window_minutes=10080,
+                reset_at=int(naive_utc_to_epoch(now + timedelta(hours=145))),
+                recorded_at=now - timedelta(minutes=offset),
+            )
+    counts = {
+        "bulk_usage_history_since": 0,
+        "positive_used_percent_deltas_by_account": 0,
+        "top_api_key_attribution_since": 0,
+        "get_settings": 0,
+    }
+    for name in counts:
+        original = getattr(DashboardRepository, name)
+
+        def count_call(method, label):
+            async def wrapped(self, *args, **kwargs):
+                counts[label] += 1
+                return await method(self, *args, **kwargs)
+
+            return wrapped
+
+        monkeypatch.setattr(DashboardRepository, name, count_call(original, name))
+    await prepare_read_snapshot("/api/dashboard/projections")
+    response = await async_client.get("/api/dashboard/projections")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["weeklyCreditPaceWindows"]["180"] == payload["weeklyCreditPace"]
+    assert all(value == 1 for value in counts.values()), counts

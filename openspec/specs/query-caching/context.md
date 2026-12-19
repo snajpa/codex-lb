@@ -91,3 +91,70 @@ usage_history(window='primary', account_id='acc_1', recorded_at='2026-03-08T11:0
 ```
 
 `latest_by_account("primary")` should return only the later row while still treating both rows as part of the same logical primary window.
+
+## Persistent analytical read models
+
+The dashboard and report read model is a durable published value, not a cache
+permission to run a collector. The independent analytical lease owns separate,
+sequential dashboard and report lanes with fresh sessions. Bounded normalized
+interest admits uncommon filters and viewer timezones; canonical presets keep
+reserved capacity. No new external cache or required configuration is involved.
+
+The dashboard producer computes all four averaging windows and overview ranges
+from one owned context. HTTP reads select a published member; expired values
+remain available with their original evaluation clock and stale/error metadata.
+Cold reads report preparation explicitly rather than zero data. Lease loss and
+shutdown cancel/join collectors before releasing their owned sessions, and an
+old producer cannot replace a newer complete publication.
+
+For example, reloading a five-minute choice reads the same complete generation
+until the next background publication. It neither starts quota sampling nor
+relabels a three-hour value as five minutes. Different filters or dates have
+separate identities. The analytical readiness endpoint checks bounded metadata,
+not stored payloads or history, independently of inference infrastructure health.
+
+MariaDB/MySQL projection reads apply the existing older-tail cap in SQL while
+retaining every row at or after the recent floor. This reduces transfer without
+changing selected observations. The additive derived-table migration validates
+unexpected layouts, including generated columns, before retry or downgrade;
+old binaries require a compatible migration-aware rollback rather than ignoring
+an unknown schema head. See [`spec.md`](./spec.md) for the normative contracts.
+
+
+## Short-window calibration and mixed snapshot contracts
+
+### Purpose and decision rationale
+
+The background dashboard producer reuses its already loaded quota history and
+executes one grouped request-work query bounded to eligible accounts and a maximum
+three-hour calibration interval. Returning account aggregates instead of request
+rows keeps refresh cost bounded; changing a browser selection never starts this SQL.
+Normative requirements live in [spec.md](./spec.md).
+
+### Version and capacity constraints
+
+Snapshot contract two uses separate keys and scheduler lease 102, so a mixed fleet
+cannot overwrite contract-one payloads or claim their data under a new schema.
+The global registry remains 64 entries, including both versions. Canonical current
+entries can preempt only idle unpinned older-version cache entries; prior pinned
+last-good and active producers remain fenced. A displaced old exact filter key is
+honestly warming rather than relabelled from a new key.
+
+### Failure modes and compatibility example
+
+A registry filled by recent old-version custom filters must not prevent the new
+dashboard and admitted report presets from becoming ready. Busy entries remain
+protected even at capacity. Separately, PostgreSQL may reflect literal defaults
+as quoted integers with explicit bigint casts. Equivalent literal spellings are
+normalized by the existing derived-table validator, while expressions, computed
+columns, constraints and incompatible defaults still refuse before mutation.
+The correction changes neither revision/parent nor intended schema or data meaning.
+
+### Verification and rollout notes
+
+Qualification covers fresh migration, exact-layout retry, downgrade/re-upgrade,
+real collector/HTTP separation, selected-window work and mixed-registry admission.
+A read-only production comparison measured the added grouped query at approximately
+83 ms across roughly 15,700 retained requests and ten accounts; this is a measured
+example, not a universal latency guarantee. Immutable source and current ownership
+need separate rollout proof before a release is described as deployed.

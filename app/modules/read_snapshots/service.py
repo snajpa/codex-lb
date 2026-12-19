@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import DashboardBadRequestError, DashboardServiceUnavailableError
 from app.core.types import JsonValue
 from app.core.utils.masking import mask_email
-from app.modules.dashboard.schemas import DashboardOverviewTimeframeKey
+from app.modules.dashboard.schemas import DashboardOverviewTimeframeKey, WeeklyPaceWindowMinutes
 from app.modules.read_snapshots.keys import report_parameters, resolve_parameters
 from app.modules.read_snapshots.repository import (
     DASHBOARD_INTERVAL_SECONDS,
@@ -83,12 +83,16 @@ class SnapshotReader:
         self,
         *,
         timeframe: DashboardOverviewTimeframeKey | None,
+        window: WeeklyPaceWindowMinutes = 180,
         redact_identity: bool = False,
         timezone_hint: str | None = None,
     ) -> dict[str, JsonValue]:
         await self.watch_timezone(timezone_hint)
         bundle = await self._read("dashboard", {}, DASHBOARD_INTERVAL_SECONDS)
         projections = cast(dict[str, JsonValue], bundle["projections"])
+        windows = cast(dict[str, JsonValue], projections["weeklyCreditPaceWindows"])
+        if str(window) not in windows:
+            raise SnapshotWarmingError("The prepared dashboard generation does not contain this averaging window")
         if timeframe is None:
             result = projections
         else:
@@ -102,6 +106,7 @@ class SnapshotReader:
                         item["displayName"] = item.get("alias") or item["email"]
                     for name in ("chatgptAccountId", "workspaceId", "workspaceLabel"):
                         item[name] = None
+        result["weeklyCreditPace"] = windows[str(window)]
         result["snapshot"] = bundle["snapshot"]
         return result
 

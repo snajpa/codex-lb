@@ -1066,3 +1066,125 @@ empty conversation ID and return a detail not-found response.
 - **WHEN** the API handles `GET /api/conversations/`
 - **THEN** it returns the same collection envelope as `GET /api/conversations`
 - **AND** it does not invoke detail lookup for an empty conversation ID
+
+### Requirement: Background-owned persistent dashboard read snapshots
+Dashboard overview and projections SHALL read complete server-side snapshots.
+HTTP requests SHALL NOT aggregate quota/request history, simulate runway, or
+start a refresh computation on cache miss or expiry. Background publication
+SHALL atomically retain all selected-window values and their evaluation clock.
+Completed snapshots SHALL survive browser refresh and application replica restart.
+
+#### Scenario: A browser reloads a five-minute selection
+- **GIVEN** a completed snapshot containing all four averaging values
+- **WHEN** the browser reloads while five minutes is selected
+- **THEN** the endpoint SHALL return that published value without starting measurement or aggregation
+- **AND** cache state SHALL NOT be represented as insufficient quota samples
+
+#### Scenario: A refresh fails or loses leadership
+- **WHEN** a background refresh fails, is cancelled, or loses its lease
+- **THEN** the previous complete value SHALL remain readable with truthful freshness
+- **AND** an abandoned producer SHALL NOT overwrite a newer publication
+
+#### Scenario: An older replica holds the metadata scheduler lease
+- **WHEN** the new snapshot worker starts during an upgrade
+- **THEN** it SHALL be able to acquire its independent refresh lease
+- **AND** producers for the same snapshot capability SHALL remain serialized and fenced
+
+#### Scenario: A snapshot is not yet available
+- **WHEN** an authenticated request names an unwarmed valid key
+- **THEN** it MAY register bounded background interest and SHALL report an explicit retryable warming state
+- **AND** it SHALL NOT compute the missing value in the HTTP task or present fabricated zero data
+
+### Requirement: MySQL projection history caps are enforced before transfer
+When a projection consumer supplies an older-tail row cap and an uncapped recent
+floor, MySQL and MariaDB SHALL return every observation at or after that floor
+plus the newest capped older observations for each account, within its cutoff.
+They SHALL NOT transfer the full older history merely to discard it in Python.
+Account probes SHALL be batched and sequential on their owned session.
+
+#### Scenario: A dense account has a week of history and a three-hour averaging floor
+- **WHEN** the background projection fetches its bounded history
+- **THEN** all observations in the three-hour window SHALL remain available
+- **AND** the capped older tail and stable timestamp/ID ordering SHALL match the existing selection exactly
+
+### Requirement: Analytical traffic readiness is independent of inference readiness
+The application SHALL expose a cheap, read-only analytical readiness check that
+requires a published dashboard and all 7/30/90-day presets for UTC and admitted
+timezones, at the current snapshot schema version and within one refresh interval.
+Report generations SHALL belong to the current local calendar day. The check
+SHALL NOT register interest, start collectors, or transfer stored JSON payloads.
+Deployment traffic qualification SHALL require this check in addition to ordinary
+inference readiness. Analytical warming or failure SHALL NOT make the existing
+inference readiness endpoint fail.
+
+#### Scenario: A newly started replica has not prepared its reports
+- **WHEN** inference infrastructure is ready but required snapshots are absent
+- **THEN** ordinary inference readiness SHALL remain successful
+- **AND** analytical traffic readiness SHALL return a retryable unavailable status
+
+#### Scenario: Another replica already published current shared snapshots
+- **WHEN** all required published generations are fresh and match the local dates
+- **THEN** analytical traffic readiness SHALL succeed without recomputation
+
+#### Scenario: A local report day rolls over
+- **WHEN** the previous day's preset generation is still stored
+- **THEN** analytical traffic readiness SHALL fail until the new day is published
+
+### Requirement: The derived-table migration resumes interrupted DDL safely
+The read-snapshot migration SHALL support retry after creating its table but
+before completing its index or revision publication, and its downgrade SHALL
+support retry after removing the derived table but before revision publication.
+Unexpected existing columns, generated expressions, defaults, indexes or constraints SHALL fail closed,
+including before a downgrade removes an existing table. Neither retry SHALL
+modify existing accounting, quota, request-history, scheduler or bridge rows.
+
+#### Scenario: MariaDB stops the migration between table and index creation
+- **WHEN** the same migration is retried at its parent revision
+- **THEN** it SHALL preserve the existing derived-table rows and finish its index
+
+#### Scenario: A cold old-version rollback stops after dropping the derived table
+- **WHEN** the downgrade is retried with the new revision still recorded
+- **THEN** it SHALL finish the downgrade without deleting or changing unrelated data
+
+#### Scenario: An existing table has an unexpected constraint or default
+- **WHEN** upgrade or downgrade encounters that table
+- **THEN** it SHALL refuse before changing its contents, schema or revision
+
+#### Scenario: A generated payload column imitates the expected storage type
+- **WHEN** upgrade or downgrade encounters a computed payload column instead of writable snapshot storage
+- **THEN** it SHALL refuse without stamping the revision or removing the unexpected table
+
+### Requirement: Bounded background short-window calibration
+Traffic calibration SHALL run only in the owned background dashboard collector,
+reuse its loaded quota histories, and bound request work to the retained calibration
+and selected averaging windows for eligible accounts. One grouped sequential query
+SHALL return calibration and all-window work/counts without transferring every raw
+request. Snapshot versioning SHALL prevent incompatible old/new payload reuse.
+HTTP reads SHALL remain snapshot-only and inference readiness independent.
+
+#### Scenario: Several windows share a background refresh
+- **WHEN** the dashboard producer prepares all averaging windows
+- **THEN** request calibration SHALL execute once on its owned session and return bounded per-account aggregates
+- **AND** selecting or refreshing a browser window SHALL NOT execute calibration SQL
+
+#### Scenario: A PostgreSQL server reflects a literal default with a type cast
+- **GIVEN** the analytical snapshot table has exactly the intended columns, defaults, constraints and index
+- **WHEN** migration retry or downgrade encounters equivalent PostgreSQL literal casts
+- **THEN** it SHALL accept that layout without changing intended DDL or unrelated data
+- **AND** incompatible defaults, expressions, generated columns and constraints SHALL still be refused before mutation
+
+
+### Requirement: Bounded mixed-version canonical admission
+During a rolling snapshot-contract upgrade, the registry SHALL retain the fixed
+global row bound and prior-version pinned last-good snapshots. A current-version
+canonical dashboard or admitted report preset SHALL be able to preempt the oldest
+idle, unpinned previous-version cache entry when the global registry is full,
+without requiring that old entry to be a day old. Active producers SHALL remain
+fenced and their entries SHALL NOT be deleted during a refresh.
+
+#### Scenario: Prior-version fresh filter cache fills the registry
+- **GIVEN** a full prior-version registry including pinned dashboard and UTC presets plus recent idle unpinned filter entries
+- **WHEN** a new-version canonical dashboard registers
+- **THEN** the oldest idle unpinned previous-version entry SHALL be preempted
+- **AND** both versions' pinned last-good entries and the global row bound SHALL be preserved
+- **AND** a read of an evicted old exact key SHALL be honestly warming, not relabelled from the new version

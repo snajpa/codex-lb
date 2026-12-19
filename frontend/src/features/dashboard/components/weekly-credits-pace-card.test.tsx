@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
 import { WeeklyCreditsPaceCard } from "@/features/dashboard/components/weekly-credits-pace-card";
 import type { WeeklyCreditPace } from "@/features/dashboard/utils";
@@ -35,6 +35,26 @@ const BASE_PACE: WeeklyCreditPace = {
 };
 
 describe("WeeklyCreditsPaceCard", () => {
+  it("keeps calibrated values without unsolicited calibration or coverage commentary", () => {
+    render(<WeeklyCreditsPaceCard burnWindowMinutes={5} onBurnWindowChange={vi.fn()} pace={{ ...BASE_PACE, burnWindowMinutes: 5,
+      runwayStatus: "runs_dry", headroomPercent: 30, headroomCredits: 500000,
+      burnRateRecentCreditsPerHour: 12000, depletionEtaHours: 8,
+      burnRateBasis: "traffic_calibrated", observedQuotaBurnRateCreditsPerHour: 0,
+      burnCalibrationMinutes: 120, burnObservedRequestCount: 465, confidence: "low",
+      burnUnpricedRequestCount: 1, burnCalibrationUnpricedRequestCount: 2,
+    }} />);
+    expect(screen.queryByTestId("weekly-pace-traffic-estimate")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("weekly-pace-incomplete-work")).not.toBeInTheDocument();
+    expect(screen.queryByText(/calibrated against|omitted unpriced|unknown, not zero|Quota percentages are rounded/)).not.toBeInTheDocument();
+    expect(screen.getByText(/at ~12K\/h/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "5 min" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("does not invent calibration metadata for a direct quota rate", () => {
+    render(<WeeklyCreditsPaceCard pace={{ ...BASE_PACE, burnRateBasis: "quota" }} />);
+    expect(screen.queryByTestId("weekly-pace-traffic-estimate")).not.toBeInTheDocument();
+  });
+
   it("renders weekly pace percentages and separates schedule gap from forecast shortfall", () => {
     render(<WeeklyCreditsPaceCard pace={BASE_PACE} />);
 
@@ -198,6 +218,7 @@ const RUNWAY_PACE: WeeklyCreditPace = {
   headroomCredits: 420_000,
   burnRateRecentCreditsPerHour: 6_000,
   depletionEtaHours: 70,
+  projectedDepletionHours: 70,
   nextReliefInHours: 26,
   nextReliefCredits: 100_800,
   resetEvents: [
@@ -254,6 +275,7 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
           headroomPercent: 8,
           headroomCredits: 48_000,
           depletionEtaHours: 8,
+          projectedDepletionHours: 8,
           nextReliefInHours: 26,
         }}
       />,
@@ -274,6 +296,7 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
           ...RUNWAY_PACE,
           runwayStatus: "runs_dry",
           depletionEtaHours: 8,
+          projectedDepletionHours: 8,
           throttleToPercent: 28,
           addProAccounts: 2,
         }}
@@ -369,6 +392,7 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
         pace={{
           ...RUNWAY_PACE,
           depletionEtaHours: 8,
+          projectedDepletionHours: 8,
           nextReliefInHours: 12,
           resetEvents: [
             { at: new Date(Date.now() + 12 * 3_600_000).toISOString(), creditsReturned: 100_800 },
@@ -383,7 +407,7 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
   });
 
   it("does not crash on an ETA beyond the representable Date range", () => {
-    render(<WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, depletionEtaHours: 3e9 }} />);
+    render(<WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, depletionEtaHours: 3e9, projectedDepletionHours: 3e9 }} />);
 
     expect(screen.getByTestId("runway-timeline")).toBeInTheDocument();
     expect(screen.getByTestId("runway-eta-marker")).not.toHaveAttribute("title");
@@ -397,11 +421,12 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
           ...RUNWAY_PACE,
           burnRateRecentCreditsPerHour: 0,
           depletionEtaHours: null,
+          projectedDepletionHours: null,
         }}
       />,
     );
 
-    expect(screen.getByText("no recent burn — holding steady")).toBeInTheDocument();
+    expect(screen.getAllByText("No quota change observed").length).toBeGreaterThan(0);
     expect(screen.queryByText("not enough recent samples to measure burn")).not.toBeInTheDocument();
     expect(screen.queryByText(/runs out in/)).not.toBeInTheDocument();
     expect(screen.queryByTestId("runway-eta-marker")).not.toBeInTheDocument();
@@ -414,6 +439,7 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
           ...RUNWAY_PACE,
           burnRateRecentCreditsPerHour: null,
           depletionEtaHours: null,
+          projectedDepletionHours: null,
         }}
       />,
     );
@@ -463,4 +489,75 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText(/at ~6K\/h/)).toBeInTheDocument();
   });
+});
+
+describe("weekly pace averaging controls", () => {
+  it("offers all four windows and passes the selected minutes", () => {
+    const onChange = vi.fn();
+    render(<WeeklyCreditsPaceCard pace={BASE_PACE} onBurnWindowChange={onChange} />);
+    for (const [label, minutes] of [["5 min", 5], ["15 min", 15], ["1 h", 60], ["3 h", 180]] as const) {
+      const button = screen.getByRole("button", { name: label });
+      expect(button).toHaveAttribute("aria-pressed", String(minutes === 180));
+      fireEvent.click(button);
+      expect(onChange).toHaveBeenLastCalledWith(minutes);
+    }
+  });
+
+  it("keeps controls during loading and never relabels old-window values", () => {
+    render(<WeeklyCreditsPaceCard pace={BASE_PACE} burnWindowMinutes={5} onBurnWindowChange={vi.fn()} isLoading />);
+    expect(screen.getByRole("button", { name: "5 min" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("50%")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading averaging values");
+    expect(screen.queryByText(/Quota percentages are rounded/)).not.toBeInTheDocument();
+  });
+
+  it("keeps controls and reports failure without old-window values", () => {
+    render(<WeeklyCreditsPaceCard pace={BASE_PACE} burnWindowMinutes={15} onBurnWindowChange={vi.fn()} error="failed" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not refresh averaging values");
+    expect(screen.getByRole("button", { name: "3 h" })).toBeEnabled();
+    expect(screen.queryByText("50%")).not.toBeInTheDocument();
+  });
+
+  it("does not call a rounded zero a measured safe runway", () => {
+    render(<WeeklyCreditsPaceCard pace={{ ...BASE_PACE, burnWindowMinutes: 5,
+      runwayStatus: "safe", headroomPercent: 50, headroomCredits: 500000,
+      burnRateRecentCreditsPerHour: 0, depletionEtaHours: null }}
+      burnWindowMinutes={5} onBurnWindowChange={vi.fn()} />);
+    expect(screen.getByTestId("weekly-runway-verdict")).toHaveTextContent("No quota change observed");
+    expect(screen.queryByText("Safe until reset")).not.toBeInTheDocument();
+  });
+});
+
+
+describe("reset-aware runway numbers", () => {
+  it("shows modeled exhaustion after early relief rather than the raw ratio", () => {
+    render(<WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, runwayStatus: "runs_dry",
+      depletionEtaHours: 50.4, projectedDepletionHours: 101.8, nextReliefInHours: 1,
+      throttleToPercent: 59.9999999 }} />);
+    expect(screen.getByText("runs out in ~4d 5h")).toBeInTheDocument();
+    expect(screen.queryByText(/arrives after depletion/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("runway-recommendations")).toHaveTextContent("~59.99% of current load");
+  });
+
+  it("does not call a no-reset counterfactual actual depletion", () => {
+    render(<WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, depletionEtaHours: 126,
+      projectedDepletionHours: null }} />);
+    expect(screen.getByText("No depletion projected over two quota windows")).toBeInTheDocument();
+    expect(screen.queryByText(/runs out in/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("runway-eta-marker")).not.toBeInTheDocument();
+  });
+
+  it("qualifies a legacy response without projection metadata", () => {
+    render(<WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, projectedDepletionHours: undefined }} />);
+    expect(screen.getByText("without resets: ~2d 22h left")).toBeInTheDocument();
+    expect(screen.queryByText(/runs out in/)).not.toBeInTheDocument();
+  });
+});
+
+
+it("does not describe a response/version failure as missing quota samples", () => {
+  render(<WeeklyCreditsPaceCard pace={null} burnWindowMinutes={5}
+    onBurnWindowChange={() => {}} error="Incompatible backend generation" />);
+  expect(screen.getByText("Incompatible backend generation")).toBeInTheDocument();
+  expect(screen.queryByText("not enough recent samples to measure burn")).not.toBeInTheDocument();
 });

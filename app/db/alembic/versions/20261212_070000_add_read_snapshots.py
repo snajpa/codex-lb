@@ -6,6 +6,9 @@ import re
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
+
+from app.db.alembic.snapshot_lineage import other_snapshot_revision_is_applied
 
 revision = "20261212_070000_add_read_snapshots"
 down_revision = "20261212_060000_add_request_logs_model_source_deleted_index"
@@ -19,7 +22,7 @@ def _columns() -> list[sa.Column]:
         sa.Column("kind", sa.String(32), nullable=False),
         sa.Column("schema_version", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("parameters_json", sa.Text(), nullable=False),
-        sa.Column("payload_json", sa.Text(), nullable=True),
+        sa.Column("payload_json", sa.Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True),
         sa.Column("generation", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("published_generation", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("generated_at", sa.DateTime(), nullable=True),
@@ -109,4 +112,5 @@ def downgrade() -> None:
     inspector = sa.inspect(op.get_bind())
     if inspector.has_table("read_snapshots"):
         _validate_existing(inspector, _columns())
-        op.drop_table("read_snapshots")
+        if not other_snapshot_revision_is_applied("20261019_020000_add_read_snapshots"):
+            op.drop_table("read_snapshots")

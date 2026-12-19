@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, case, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.dialect_sql import is_mysql
 from app.db.models import Account, RequestLog
 from app.modules.reports.filters import (
     MISSING_USERAGENT_GROUP,
@@ -92,7 +93,7 @@ class ReportsRepository:
         # SQLite's legacy driver can leave SELECT outside a DB transaction even
         # when SQLAlchemy has an active logical transaction, so do not assume it.
         dialect = self._session.get_bind().dialect.name
-        if dialect != "postgresql":
+        if not (is_mysql(dialect) or dialect == "postgresql"):
             return False
         connection = await self._session.connection()
         return await connection.get_isolation_level() in ("REPEATABLE READ", "SERIALIZABLE")

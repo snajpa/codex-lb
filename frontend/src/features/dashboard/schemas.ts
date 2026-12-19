@@ -124,7 +124,10 @@ const WeeklyCreditApiKeyAttributionSchema = z.object({
 const WeeklyCreditPaceStatusSchema = z.enum(["behind", "on_track", "ahead", "danger"]);
 const WeeklyCreditRunwayStatusSchema = z.enum(["safe", "tight", "runs_dry"]);
 
+export type WeeklyPaceWindowMinutes = 5 | 15 | 60 | 180;
+
 const WeeklyCreditPaceSchema = z.object({
+  burnWindowMinutes: z.union([z.literal(5), z.literal(15), z.literal(60), z.literal(180)]).optional(),
   totalFullCredits: z.number(),
   totalActualRemainingCredits: z.number(),
   totalExpectedRemainingCredits: z.number(),
@@ -143,9 +146,15 @@ const WeeklyCreditPaceSchema = z.object({
   reduceByPercent: z.number().nullable(),
   proAccountEquivalentToCoverOverPlan: z.number().nullable(),
   proAccountsToCoverOverPlan: z.number().int().nullable(),
-  projectedDepletionHours: z.number().nullable(),
+  projectedDepletionHours: z.number().nullable().optional(),
   projectedMinimumRemainingCredits: z.number().nullable(),
   forecastBurnRateCreditsPerHour: z.number().nullable(),
+  burnRateBasis: z.enum(["quota", "traffic_calibrated"]).optional(),
+  observedQuotaBurnRateCreditsPerHour: z.number().nullable().optional(),
+  burnCalibrationMinutes: z.number().nonnegative().nullable().optional(),
+  burnObservedRequestCount: z.number().int().nonnegative().nullable().optional(),
+  burnUnpricedRequestCount: z.number().int().nonnegative().nullable().optional(),
+  burnCalibrationUnpricedRequestCount: z.number().int().nonnegative().nullable().optional(),
   scheduledBurnRateCreditsPerHour: z.number(),
   // Runway fields (additive; optional so older backends still parse).
   headroomPercent: z.number().optional(),
@@ -197,7 +206,7 @@ export const ApiSpendProjectionSchema = z.object({
 export type ApiSpendProjection = z.infer<typeof ApiSpendProjectionSchema>;
 
 export const DashboardOverviewSchema = z.object({
-  snapshot: ReadSnapshotSchema.optional(),
+  snapshot: ReadSnapshotSchema.nullable().optional(),
   lastSyncAt: z.iso.datetime({ offset: true }).nullable(),
   timeframe: DashboardOverviewTimeframeSchema,
   accounts: z.array(AccountSummarySchema),
@@ -222,7 +231,13 @@ export const DashboardOverviewSchema = z.object({
 });
 
 export const DashboardProjectionsSchema = z.object({
-  snapshot: ReadSnapshotSchema.optional(),
+  snapshot: ReadSnapshotSchema.nullable().optional(),
+  weeklyCreditPaceWindows: z.object({
+    5: WeeklyCreditPaceSchema.nullable(),
+    15: WeeklyCreditPaceSchema.nullable(),
+    60: WeeklyCreditPaceSchema.nullable(),
+    180: WeeklyCreditPaceSchema.nullable(),
+  }).optional(),
   depletionPrimary: DepletionSchema.nullable().optional(),
   depletionSecondary: DepletionSchema.nullable().optional(),
   weeklyCreditPace: WeeklyCreditPaceSchema.nullable().optional(),

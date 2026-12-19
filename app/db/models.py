@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
     false,
     func,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy import Enum as SqlEnum
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.core.auth.dashboard_session_ttl import DEFAULT_DASHBOARD_SESSION_TTL_SECONDS
@@ -803,7 +805,9 @@ class ReadSnapshot(Base):
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     parameters_json: Mapped[str] = mapped_column(Text, nullable=False)
-    payload_json: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    payload_json: Mapped[str | None] = mapped_column(
+        Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=True
+    )
     generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     published_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     generated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { AuthSessionSchema } from "../src/features/auth/schemas";
 import { DashboardProjectionsSchema } from "../src/features/dashboard/schemas";
+import { ReportsResponseSchema } from "../src/features/reports/schemas";
 import {
   createAccountSummary,
   createDashboardAuthSession,
@@ -644,4 +645,202 @@ test("accounting dashboard retains upstream credit runway and every account row"
     await page.screenshot({ path: path.join(directory, "dashboard-mobile.png"), fullPage: true });
   }
   expect(failures).toEqual([]);
+});
+
+
+test("weekly pace switches all averaging windows against the real backend", async ({ page }) => {
+  execFileSync("python3", [path.resolve("browser-smoke/seed_accounting.py")], { cwd: path.resolve(".."), env: process.env });
+  const initialProjection = page.waitForResponse(response => new URL(response.url()).pathname === "/api/dashboard/projections");
+  await page.goto("/dashboard", { waitUntil: "networkidle" });
+  const initialResponse = await initialProjection;
+  const projections = DashboardProjectionsSchema.parse(await initialResponse.json());
+  expect(projections.weeklyCreditPaceWindows).toBeDefined();
+  const requests: string[] = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/api/dashboard/projections") requests.push(request.url());
+  });
+  const controls = page.getByRole("group", { name: "Average over" });
+  await expect(controls.getByRole("button", { name: "3 h", exact: true })).toHaveAttribute("aria-pressed", "true");
+  for (const [label, minutes] of [["5 min", 5], ["15 min", 15], ["1 h", 60], ["3 h", 180]] as const) {
+    const pace = projections.weeklyCreditPaceWindows![minutes];
+    expect(pace?.burnWindowMinutes).toBe(minutes);
+    expect(pace?.forecastBurnRateCreditsPerHour).toBe(pace?.burnRateRecentCreditsPerHour);
+    await controls.getByRole("button", { name: label, exact: true }).click();
+    await expect(controls.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("Loading averaging values…", { exact: true })).toHaveCount(0);
+    if (pace?.burnRateRecentCreditsPerHour) {
+      await expect(page.getByText(`at ~${new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }).format(pace.burnRateRecentCreditsPerHour)}/h`, { exact: true })).toBeVisible();
+    }
+  }
+  expect(requests).toHaveLength(0);
+  await controls.getByRole("button", { name: "15 min", exact: true }).click();
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(controls.getByRole("button", { name: "15 min", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await controls.scrollIntoViewIfNeeded();
+  for (const label of ["5 min", "15 min", "1 h", "3 h"]) {
+    await expect(controls.getByRole("button", { name: label, exact: true })).toBeInViewport();
+  }
+  const directory = process.env.DASHBOARD_SCREENSHOT_OUTPUT_DIR;
+  if (directory) await page.screenshot({ path: path.join(directory, "weekly-pace-mobile.png"), fullPage: true });
+});
+
+test("weekly pace honors clicks while its eager background values are pending", async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0;
+  await page.route("**/api/dashboard/projections", async route => {
+    requests += 1;
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.goto("/dashboard", { waitUntil: "domcontentloaded" });
+  const controls = page.getByRole("group", { name: "Average over" });
+  await expect.poll(() => requests).toBe(1);
+  await controls.getByRole("button", { name: "5 min", exact: true }).click();
+  await controls.getByRole("button", { name: "1 h", exact: true }).click();
+  await expect(page.getByText("Loading averaging values…", { exact: true })).toBeVisible();
+  release();
+  await expect(page.getByText("Loading averaging values…", { exact: true })).toHaveCount(0);
+  await expect(controls.getByRole("button", { name: "1 h", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("weekly-runway-verdict")).toBeVisible();
+  expect(requests).toBe(1);
+});
+
+test("weekly pace recovers all cached windows after a shared background failure", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("codex-lb-dashboard-refresh-seconds", "5"));
+  let fail = true;
+  await page.route("**/api/dashboard/projections", async route => {
+    if (fail) await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: { code: "probe", message: "unavailable" } }) });
+    else await route.continue();
+  });
+  await page.goto("/dashboard", { waitUntil: "domcontentloaded" });
+  const controls = page.getByRole("group", { name: "Average over" });
+  await controls.getByRole("button", { name: "5 min", exact: true }).click();
+  await expect(page.getByText("Could not refresh averaging values. Automatic refresh will retry.")).toBeVisible({ timeout: 20_000 });
+  fail = false;
+  await page.evaluate(() => { window.dispatchEvent(new Event("blur")); window.dispatchEvent(new Event("focus")); });
+  await expect(page.getByText("Could not refresh averaging values. Automatic refresh will retry.")).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByTestId("weekly-runway-verdict")).toBeVisible();
+  for (const label of ["15 min", "1 h", "3 h"]) {
+    await controls.getByRole("button", { name: label, exact: true }).click();
+    await expect(page.getByText("Loading averaging values…", { exact: true })).toHaveCount(0);
+  }
+});
+
+test("the built selectable card does not label a cumulative fallback as three hours", async ({ page }) => {
+  for (const endpoint of ["overview", "projections"]) {
+    await page.route(`**/api/dashboard/${endpoint}**`, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), weeklyCreditPace: null } });
+    });
+  }
+  await page.goto("/dashboard", { waitUntil: "networkidle" });
+  await expect(page.getByRole("group", { name: "Average over" })).toBeVisible();
+  await expect(page.getByTestId("weekly-runway-verdict")).toHaveCount(0);
+  await expect(page.getByText("not enough recent samples to measure burn")).toBeVisible();
+});
+
+
+test("reset-aware runway renders later depletion and a conservative feasible load", async ({ page }) => {
+  for (const endpoint of ["overview", "projections"]) {
+    await page.route(`**/api/dashboard/${endpoint}**`, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      await route.fulfill({ response, json: { ...payload, weeklyCreditPaceWindows: undefined, weeklyCreditPace: { ...payload.weeklyCreditPace,
+        burnWindowMinutes: 180, burnRateRecentCreditsPerHour: 500, forecastBurnRateCreditsPerHour: 500,
+        headroomCredits: 25200, headroomPercent: 50, depletionEtaHours: 50.4, projectedDepletionHours: 101.8,
+        nextReliefInHours: 1, nextReliefCredits: 25700, runwayStatus: "runs_dry", throttleToPercent: 59.9999999,
+      } } });
+    });
+  }
+  await page.goto("/dashboard", { waitUntil: "networkidle" });
+  await expect(page.getByText("runs out in ~4d 5h", { exact: true })).toBeVisible();
+  await expect(page.getByText("~59.99% of current load", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("weekly-runway-verdict")).toHaveText("Runs dry");
+  await expect(page.getByText(/arrives after depletion/)).toHaveCount(0);
+});
+
+test("reset-aware runway does not turn a no-reset ratio into actual exhaustion", async ({ page }) => {
+  for (const endpoint of ["overview", "projections"]) {
+    await page.route(`**/api/dashboard/${endpoint}**`, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      await route.fulfill({ response, json: { ...payload, weeklyCreditPaceWindows: undefined, weeklyCreditPace: { ...payload.weeklyCreditPace,
+        burnWindowMinutes: 180, burnRateRecentCreditsPerHour: 200, forecastBurnRateCreditsPerHour: 200,
+        headroomCredits: 25200, headroomPercent: 50, depletionEtaHours: 126, projectedDepletionHours: null,
+        runwayStatus: "safe", throttleToPercent: null,
+      } } });
+    });
+  }
+  await page.goto("/dashboard", { waitUntil: "networkidle" });
+  await expect(page.getByText("No depletion projected over two quota windows", { exact: true })).toBeVisible();
+  await expect(page.getByText(/runs out in/)).toHaveCount(0);
+  await expect(page.getByTestId("runway-eta-marker")).toHaveCount(0);
+});
+
+test("prepared report presets and five-minute reload use independently refreshed server snapshots", async ({ page }) => {
+  test.setTimeout(360_000);
+  execFileSync("python3", [path.resolve("browser-smoke/seed_accounting.py")], { cwd: path.resolve(".."), env: process.env });
+  const projectionResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/dashboard/projections" && response.ok());
+  await page.goto("/dashboard", { waitUntil: "networkidle" });
+  const initialResponse = await projectionResponse;
+  const initial = DashboardProjectionsSchema.parse(await initialResponse.json());
+  expect(initial.snapshot?.generatedAt).toBeTruthy();
+  expect(initial.snapshot?.refreshIntervalSeconds).toBe(300);
+  expect(initialResponse.headers()["connection"]).toBe("close");
+  expect(initial.weeklyCreditPaceWindows?.[5]?.burnRateRecentCreditsPerHour).toBeGreaterThan(0);
+  const controls = page.getByRole("group", { name: "Average over" });
+  await controls.getByRole("button", { name: "5 min", exact: true }).click();
+  await expect(page.getByTestId("read-snapshot-status")).toHaveCount(0);
+
+  // No report HTTP request preceded these preset reads. The real worker,
+  // rather than an endpoint or a test collector call, prepared every bundle.
+  const end = new Date().toISOString().slice(0, 10);
+  for (const days of [7, 30, 90]) {
+    const start = new Date(`${end}T00:00:00Z`);
+    start.setUTCDate(start.getUTCDate() - days + 1);
+    const query = new URLSearchParams({ start_date: start.toISOString().slice(0, 10), end_date: end, timezone: "UTC" });
+    const response = await page.request.get(`/api/reports?${query}`);
+    expect(response.status()).toBe(200);
+    const report = ReportsResponseSchema.parse(await response.json());
+    expect(report.snapshot?.generatedAt).toBeTruthy();
+    expect(report.snapshot?.stale).toBe(false);
+    expect(report.speedMetricsAvailable).toBe(days <= 7);
+  }
+
+  const screenshotDirectory = process.env.DASHBOARD_SCREENSHOT_OUTPUT_DIR;
+  if (screenshotDirectory) await page.screenshot({ path: path.join(screenshotDirectory, "prepared-five-minute-before.png"), fullPage: true });
+
+  // Leave a built page alive through a REAL five-minute production cadence.
+  // No accelerated clock, shortened scheduler interval or request-triggered
+  // collection is used. All subsequent reads must contain a newer generation.
+  const observations = spawn("python3", [path.resolve("browser-smoke/seed_accounting.py"), "--observe"], {
+    cwd: path.resolve(".."), env: process.env, stdio: ["ignore", "inherit", "inherit"],
+  });
+  const observedExit = new Promise<void>((resolve, reject) => {
+    observations.once("exit", () => resolve());
+    observations.once("error", reject);
+  });
+  try {
+    await page.waitForTimeout(310_000);
+    expect(observations.exitCode).toBeNull();
+    const afterResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/dashboard/projections" && response.ok());
+    await page.reload({ waitUntil: "networkidle" });
+    const after = DashboardProjectionsSchema.parse(await (await afterResponse).json());
+    expect(after.snapshot!.generation).toBeGreaterThan(initial.snapshot!.generation);
+    expect(new Date(after.snapshot!.generatedAt!).getTime()).toBeGreaterThan(new Date(initial.snapshot!.generatedAt!).getTime());
+    expect(after.snapshot!.stale).toBe(false);
+    expect(after.weeklyCreditPaceWindows?.[5]?.burnWindowMinutes).toBe(5);
+    expect(after.weeklyCreditPaceWindows?.[5]?.burnRateRecentCreditsPerHour).toBeGreaterThan(0);
+    await expect(controls.getByRole("button", { name: "5 min", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("Loading averaging values…", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("not enough recent samples to measure burn", { exact: true })).toHaveCount(0);
+    await expect(page.getByTestId("read-snapshot-status")).toHaveCount(0);
+    if (screenshotDirectory) await page.screenshot({ path: path.join(screenshotDirectory, "prepared-five-minute-after.png"), fullPage: true });
+  } finally {
+    observations.kill("SIGTERM");
+    await observedExit;
+  }
 });

@@ -10,6 +10,7 @@ from time import monotonic
 from app.core.scheduling.leader_election import LeaderElection
 from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.core.types import JsonValue
+from app.db.dialect_sql import is_mysql
 from app.db.session import get_background_session
 from app.modules.read_snapshots.collectors import dashboard_snapshot, report_snapshot
 from app.modules.read_snapshots.keys import REPORT_PRESETS, local_today, resolve_parameters
@@ -139,7 +140,7 @@ class ReadSnapshotScheduler:
             async with asyncio.timeout(REFRESH_TIMEOUT_SECONDS):
                 async with get_background_session() as session:
                     dialect = session.get_bind().dialect.name
-                    if kind != "dashboard" and dialect == "postgresql":
+                    if kind != "dashboard" and (is_mysql(dialect) or dialect == "postgresql"):
                         # This is a fresh, owned analytical session. Keep all
                         # report statements on one view; the per-connection
                         # override is restored when it returns to the pool.

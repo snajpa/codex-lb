@@ -133,6 +133,7 @@ from app.modules.proxy.ring_membership import (
 from app.modules.quota_planner import api as quota_planner_api
 from app.modules.quota_planner.scheduler import build_quota_planner_scheduler
 from app.modules.rate_limit_reset_credits import api as rate_limit_reset_credits_api
+from app.modules.read_snapshots.connection_middleware import DashboardConnectionMiddleware
 from app.modules.read_snapshots.scheduler import build_read_snapshot_scheduler
 from app.modules.reports import api as reports_api
 from app.modules.reports.cache import ReportsCaches
@@ -1241,6 +1242,7 @@ def create_app() -> FastAPI:
     )
     add_backend_api_codex_v1_alias_middleware(app)
     add_app_version_middleware(app)
+    app.add_middleware(DashboardConnectionMiddleware)
     add_exception_handlers(app)
     add_trusted_proxy_headers_middleware(app)
 
