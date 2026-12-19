@@ -2147,5 +2147,16 @@
   "settings.telemetry.preview.completedDay": "完了した日",
   "settings.telemetry.noticeDialog.title": "利用統計の送信内容が更新されました",
   "settings.telemetry.noticeDialog.description": "このインスタンスが送信する匿名データは、前回の確認以降に変更されました。保存された利用統計の選択は変更されておらず、設定からいつでも変更できます。",
-  "settings.telemetry.noticeDialog.acknowledge": "確認しました"
+  "settings.telemetry.noticeDialog.acknowledge": "確認しました",
+  "dashboard.usage.allowanceUnknown": "割り当て量不明",
+  "dashboard.usage.excludedAccounts": "クレジットの推計小計には、割り当て量が不明な {{count}} 件のアカウントが含まれていません。",
+  "dashboard.usage.forecastUnavailable": "週間クレジットを予測できません。{{count}} 件のアカウントについて、上流から使用率のみが返され、サブスクリプションの割り当て量は不明です。",
+  "dashboard.weeklyPace.averagingWindow": "平均の集計期間",
+  "dashboard.weeklyPace.burnUnknown": "消費ペース未計測",
+  "dashboard.weeklyPace.noObservedBurn": "使用枠の変化は観測されていません",
+  "dashboard.weeklyPace.noProjectedDepletion": "今後 2 回の使用枠期間内に使い切る見込みはありません",
+  "dashboard.weeklyPace.windowLoadFailed": "平均値を更新できませんでした。自動的に再試行します。",
+  "dashboard.weeklyPace.windowLoading": "平均値を読み込み中…",
+  "dashboard.weeklyPace.withoutResets": "リセットなしの場合：残り約 {{duration}}",
+  "readSnapshot.incompatible": "サーバーの応答に選択した集計期間が含まれていません。対応するデータを待っています。"
 }
