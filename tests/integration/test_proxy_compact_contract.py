@@ -50,7 +50,7 @@ async def test_compact_endpoint_records_session_kind_and_uses_remaining_deadline
     seen_budgets: list[float | None] = []
 
     async def compact(payload, headers, access_token, account_id):
-        seen_budgets.append(proxy_client_module._effective_compact_total_timeout())
+        seen_budgets.append(proxy_client_module._effective_compact_total_timeout(None))
         return CompactResponsePayload.model_validate(
             {
                 "object": "response.compaction",
