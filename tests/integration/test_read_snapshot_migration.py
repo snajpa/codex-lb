@@ -31,6 +31,43 @@ pytestmark = pytest.mark.integration
 
 _PARENT = "20261212_060000_add_request_logs_model_source_deleted_index"
 _REVISION = "20261212_070000_add_read_snapshots"
+_FORK_REVISION = "20261019_020000_add_read_snapshots"
+_FORK_PARENT = "20260926_030000_add_request_logs_facet_indexes"
+_UPSTREAM_HEAD = "20261219_000000_scale_api_key_credit_counters"
+_MERGED_HEAD = "20261219_010000_merge_fork_snapshot_lineage"
+
+
+@pytest.mark.parametrize(
+    ("starting_revision", "other_snapshot_parent"),
+    [(_FORK_REVISION, _PARENT), (_UPSTREAM_HEAD, _FORK_PARENT)],
+)
+def test_snapshot_lineages_merge(migration_url, starting_revision, other_snapshot_parent):  # noqa: F811
+    run_upgrade(migration_url, starting_revision, bootstrap_legacy=False)
+    engine = create_engine(to_sync_database_url(migration_url))
+    payload = '{"data":"' + "x" * 80_000 + '"}'
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO read_snapshots "
+                    "(snapshot_key,kind,parameters_json,payload_json,refresh_at,requested_at) "
+                    "VALUES (:key,'dashboard','{}',:payload,'2026-10-19 00:00:00','2026-10-19 00:00:00')"
+                ),
+                {"key": "d" * 64, "payload": payload},
+            )
+        run_upgrade(migration_url, "head", bootstrap_legacy=False)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == _MERGED_HEAD
+            assert connection.execute(text("SELECT payload_json FROM read_snapshots")).scalar_one() == payload
+        # Reverse the peer snapshot revision and confirm the surviving lineage
+        # still owns the original table. This is not a full release rollback.
+        command.downgrade(_build_alembic_config(migration_url), other_snapshot_parent)
+        with engine.connect() as connection:
+            applied = set(connection.execute(text("SELECT version_num FROM alembic_version")).scalars())
+            assert {starting_revision, other_snapshot_parent} <= applied
+            assert connection.execute(text("SELECT payload_json FROM read_snapshots")).scalar_one() == payload
+    finally:
+        engine.dispose()
 
 
 def test_read_snapshots_upgrade_downgrade_preserves_accounting(migration_url):  # noqa: F811 - imported pytest fixture

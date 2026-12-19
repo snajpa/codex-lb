@@ -4284,10 +4284,14 @@ async def test_api_key_reservation_released_on_compact_upstream_failure(async_cl
 
 
 @pytest.mark.asyncio
-async def test_api_key_compact_preserves_large_inline_image_and_settles_known_usage(
+@pytest.mark.parametrize("image_length,expected_status", [(350_000, 200), (500_000, 400)])
+async def test_api_key_compact_inline_image_wire_budget(
     async_client,
     monkeypatch,
+    image_length,
+    expected_status,
 ):
+    image_url = "data:image/png;base64," + "A" * image_length
     enable = await async_client.put(
         "/api/settings",
         json={
@@ -4320,7 +4324,7 @@ async def test_api_key_compact_preserves_large_inline_image_and_settles_known_us
             "input": [
                 {
                     "role": "user",
-                    "content": [{"type": "input_image", "image_url": "data:image/png;base64," + "A" * 500_000}],
+                    "content": [{"type": "input_image", "image_url": image_url}],
                 }
             ],
             "parallel_tool_calls": False,
@@ -4372,22 +4376,26 @@ async def test_api_key_compact_preserves_large_inline_image_and_settles_known_us
         },
     )
 
-    assert response.status_code == 200
-    assert len(wire_payloads) == 1
-    assert wire_payloads[0]["input"] == [
-        {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64," + "A" * 500_000}]},
-    ]
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert len(wire_payloads) == 1
+        assert wire_payloads[0]["input"] == [
+            {"role": "user", "content": [{"type": "input_image", "image_url": image_url}]},
+        ]
+    else:
+        assert response.json()["error"]["code"] == "responses_compact_input_too_large"
+        assert wire_payloads == []
     async with SessionLocal() as session:
         limits = await ApiKeysRepository(session).get_limits_by_key(key_id)
         assert len(limits) == 1
-        assert limits[0].current_value == 10
+        assert limits[0].current_value == (10 if expected_status == 200 else 0)
         reservations = (
             (await session.execute(select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.api_key_id == key_id)))
             .scalars()
             .all()
         )
         assert len(reservations) == 1
-        assert reservations[0].status == "finalized"
+        assert reservations[0].status == ("finalized" if expected_status == 200 else "released")
 
 
 @pytest.mark.asyncio
