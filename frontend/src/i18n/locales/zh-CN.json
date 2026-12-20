@@ -933,6 +933,8 @@
   "dashboard.weeklyPace.burnUnknown": "消耗速率未测量",
   "dashboard.weeklyPace.averagingWindow": "平均时段",
   "dashboard.weeklyPace.noObservedBurn": "未观测到配额变化",
+  "dashboard.weeklyPace.recentActivity": "近期活动",
+  "dashboard.weeklyPace.completedRequests_other": "此时段已完成 {{count}} 个请求",
   "dashboard.weeklyPace.windowLoading": "正在加载平均值…",
   "dashboard.weeklyPace.windowLoadFailed": "无法刷新平均值。自动刷新将重试。",
   "dashboard.weeklyPace.actual": "实际",

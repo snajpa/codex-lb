@@ -96,6 +96,7 @@ class WeeklyCreditPaceResponse(DashboardModel):
     observed_quota_burn_rate_credits_per_hour: float | None = None
     burn_calibration_minutes: float | None = None
     burn_observed_request_count: int | None = None
+    recent_successful_request_count: int | None = None
     burn_unpriced_request_count: int | None = None
     burn_calibration_unpriced_request_count: int | None = None
     total_full_credits: float

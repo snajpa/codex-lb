@@ -247,6 +247,8 @@ function RunwayWeeklyCreditsPaceCard({
   const saturated =
     pace.saturatedAccountCount != null && pace.accountCount > 0 && pace.saturatedAccountCount === pace.accountCount;
   const measured = burnRate != null && burnRate > 0;
+  const completedRequests = pace.recentSuccessfulRequestCount ?? 0;
+  const noBurnLabel = burnRate === 0 ? "dashboard.weeklyPace.noObservedBurn" : "dashboard.weeklyPace.burnUnknown";
   const runsDry = measured && runwayStatus === "runs_dry";
 
   // The depletion/reset tooltips are read-only timestamps, so they follow the
@@ -282,7 +284,7 @@ function RunwayWeeklyCreditsPaceCard({
             VERDICT_BADGE_CLASSES[measured ? runwayStatus : "safe"],
           )}
         >
-          {t(measured ? VERDICT_LABEL_KEYS[runwayStatus] : burnRate === 0 ? "dashboard.weeklyPace.noObservedBurn" : "dashboard.weeklyPace.burnUnknown")}
+          {t(measured ? VERDICT_LABEL_KEYS[runwayStatus] : completedRequests > 0 ? "dashboard.weeklyPace.recentActivity" : noBurnLabel)}
         </span>
       </div>
       {controls}
@@ -318,6 +320,11 @@ function RunwayWeeklyCreditsPaceCard({
             )}
             {burnRateLine ? <span className="ml-1.5">{burnRateLine}</span> : null}
           </p>
+          {!measured && completedRequests > 0 ? (
+            <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+              {t("dashboard.weeklyPace.completedRequests", { count: completedRequests })}
+            </p>
+          ) : null}
           {saturated ? (
             <p className="mt-1 text-[11px] text-muted-foreground">{t("dashboard.weeklyPace.saturatedFloor")}</p>
           ) : null}

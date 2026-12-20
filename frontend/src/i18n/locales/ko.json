@@ -933,6 +933,8 @@
   "dashboard.weeklyPace.burnUnknown": "소모량 측정 불가",
   "dashboard.weeklyPace.averagingWindow": "평균 기간",
   "dashboard.weeklyPace.noObservedBurn": "관측된 사용량 변화 없음",
+  "dashboard.weeklyPace.recentActivity": "최근 활동",
+  "dashboard.weeklyPace.completedRequests_other": "이 기간에 요청 {{count}}개 완료",
   "dashboard.weeklyPace.windowLoading": "평균값을 불러오는 중…",
   "dashboard.weeklyPace.windowLoadFailed": "평균값을 새로고침하지 못했습니다. 자동 새로고침으로 다시 시도합니다.",
   "dashboard.weeklyPace.actual": "실제",
