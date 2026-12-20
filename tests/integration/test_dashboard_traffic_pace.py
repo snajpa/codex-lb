@@ -147,6 +147,8 @@ async def test_missing_priced_usage_keeps_honest_direct_quota_basis(async_client
     assert pace["burnRateBasis"] == "quota"
     assert pace["burnRateRecentCreditsPerHour"] == 0
     assert pace["burnObservedRequestCount"] is None
+    assert pace["recentSuccessfulRequestCount"] == 1
+    assert pace["depletionEtaHours"] is None
     assert pace["burnCalibrationMinutes"] is None
 
 
