@@ -153,6 +153,7 @@ const WeeklyCreditPaceSchema = z.object({
   observedQuotaBurnRateCreditsPerHour: z.number().nullable().optional(),
   burnCalibrationMinutes: z.number().nonnegative().nullable().optional(),
   burnObservedRequestCount: z.number().int().nonnegative().nullable().optional(),
+  recentSuccessfulRequestCount: z.number().int().nonnegative().nullable().optional(),
   burnUnpricedRequestCount: z.number().int().nonnegative().nullable().optional(),
   burnCalibrationUnpricedRequestCount: z.number().int().nonnegative().nullable().optional(),
   scheduledBurnRateCreditsPerHour: z.number(),

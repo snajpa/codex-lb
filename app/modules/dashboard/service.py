@@ -290,9 +290,10 @@ class DashboardService:
             until=now,
         )
         pace_now = utcnow()
+        pace_account_ids = {account.id for account in accounts if account.status in PACE_ELIGIBLE_ACCOUNT_STATUSES}
         traffic_calibrations = build_pace_calibrations(
             secondary_history,
-            eligible_accounts={account.id for account in accounts if account.status in PACE_ELIGIBLE_ACCOUNT_STATUSES},
+            eligible_accounts=pace_account_ids,
             now=pace_now,
         )
         traffic_work = await self._repo.traffic_pace_work(traffic_calibrations, now=pace_now)
@@ -312,6 +313,24 @@ class DashboardService:
             )
             for window in WEEKLY_PACE_WINDOWS
         }
+        unmeasured_windows = [
+            window
+            for window, pace in weekly_credit_pace_windows.items()
+            if pace is not None and not pace.burn_rate_recent_credits_per_hour
+        ]
+        if unmeasured_windows:
+            weekly_account_ids = {
+                account_id
+                for account_id, rows in secondary_history.items()
+                if account_id in pace_account_ids and rows and rows[-1].window_minutes == 10080
+            }
+            counts = await self._repo.recent_successful_request_counts(
+                weekly_account_ids, unmeasured_windows, now=pace_now
+            )
+            for window, count in counts.items():
+                pace = weekly_credit_pace_windows[window]
+                if pace is not None:
+                    pace.recent_successful_request_count = count
         weekly_credit_pace = weekly_credit_pace_windows[burn_window_minutes]
         await _attach_top_api_keys(self._repo, weekly_credit_pace, now)
         if weekly_credit_pace is not None:

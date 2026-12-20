@@ -238,6 +238,23 @@ class DashboardRepository:
         )
         return [SpendProjectionInput(*row) for row in result.all()]
 
+    async def recent_successful_request_counts(
+        self, account_ids: set[str], windows: list[WeeklyPaceWindowMinutes], *, now: datetime
+    ) -> dict[WeeklyPaceWindowMinutes, int]:
+        if not account_ids or not windows:
+            return {}
+        cutoffs = [now - timedelta(minutes=minutes) for minutes in windows]
+        statement = select(*(func.count(case((RequestLog.requested_at >= cutoff, 1))) for cutoff in cutoffs)).where(
+            RequestLog.requested_at >= min(cutoffs),
+            RequestLog.requested_at < now,
+            RequestLog.account_id.in_(account_ids),
+            RequestLog.status == "success",
+            RequestLog.deleted_at.is_(None),
+            RequestLogsRepository._exclude_warmup_clause(),
+        )
+        counts = (await self._session.execute(statement)).one()
+        return dict(zip(windows, counts, strict=True))
+
     async def traffic_pace_work(
         self, calibrations: Mapping[str, PaceCalibration], *, now: datetime
     ) -> dict[str, PaceTrafficWork]:
