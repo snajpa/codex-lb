@@ -449,6 +449,23 @@ describe("WeeklyCreditsPaceCard runway layout", () => {
     expect(screen.queryByText(/runs out in/)).not.toBeInTheDocument();
   });
 
+  it.each([0, null])("separates completed requests from a quota burn of %s", (burnRate) => {
+    render(
+      <WeeklyCreditsPaceCard pace={{
+        ...RUNWAY_PACE,
+        burnRateRecentCreditsPerHour: burnRate,
+        recentSuccessfulRequestCount: 5,
+        depletionEtaHours: null,
+        projectedDepletionHours: null,
+      }} />,
+    );
+
+    expect(screen.getByTestId("weekly-runway-verdict")).toHaveTextContent("Recent activity");
+    expect(screen.getByText("5 requests completed in this window")).toBeVisible();
+    expect(screen.getByText(burnRate === 0 ? "No quota change observed" : "not enough recent samples to measure burn")).toBeVisible();
+    expect(screen.queryByText(/runs out in/)).not.toBeInTheDocument();
+  });
+
   it("falls back to the legacy layout when a headroom companion is missing", () => {
     const { unmount } = render(
       <WeeklyCreditsPaceCard pace={{ ...RUNWAY_PACE, headroomPercent: undefined }} />,
